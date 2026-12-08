@@ -1,136 +1,111 @@
-# Task 1 实施报告：枚举、配置与 Review schema
+# Task 1 实施报告：LangGraph fan-out / 按 interrupt id resume
 
 ## 状态
 
-已完成。
+DONE
 
-## 实现内容
+按 `interrupt.id` 单镜 resume **可用**。不需要降级 B（生产并行、审核串行化）。后续任务默认可以按 id 恢复其中一镜，另一镜保持 pending。
 
-- 为项目和工作流增加 `CONTENT_APPROVED` 状态。
-- 增加 `RESEARCH`、`STORY_OUTLINE`、`SCRIPT`、`DIALOGUE`、`STORYBOARD` 产物类型，并保留兼容用的 `CONTENT_BUNDLE`。
-- 增加内容 LLM 模式、密钥、Base URL 和模型配置；模式仅允许 `mock` 或 `real`。
-- 为 `ReviewCreate` 增加 `redo_from`，拒绝审核时强制填写，并限制为任务指定的六个阶段。
-- 更新 `.env.example` 和既有拒绝审核 API 用例。
+本任务只加了最小 `InMemorySaver` 探针，没有改生产 `ai_video` 图，也没有改 `pyproject.toml`。
+
+## 提交
+
+`16946a9` `test: 核验 LangGraph 多镜 Send 与按 interrupt_id 单镜 resume`
+
+## 环境
+
+- `langgraph==1.2.25`
+- `langgraph-checkpoint==4.3.2`
+- `pyproject.toml` 仍是 `langgraph>=0.3.0`。brief 要求环境已是 1.x 时只做文档确认，所以没有抬依赖下限。
+
+## 实现
+
+`tests/test_langgraph_fanout_resume.py`：
+
+- `Overall.shots` 经 `START` 的 conditional edge `fanout()` 发出两条 `Send("worker", {"shot_number": n})`。
+- `worker` 调用 `interrupt({"shot_number": n})`，resume 值必须是 `"ok"` 才写入 `done`。
+- 用 `invoke(..., version="v2")` 的 `GraphOutput.interrupts`，并与 `get_state(config).interrupts` 对照。
+
+## 已证明的行为
+
+1. 一次 invoke 得到 **2** 个 pending interrupt，id 不同，payload 分别是 `shot_number` 1 和 2。`get_state` 与 invoke 返回的 id 集合一致。
+2. `Command(resume={shot_1 的 interrupt.id: "ok"})` **只完成 shot 1**。shot 2 仍 pending，而且 **id 不变**。此时 `done == [1]`，部分写入已经可见。
+3. 再用 shot 2 的原 id resume 之后，interrupts 为空，`done` 为 `[1, 2]`，`next` 为空。
+4. 同一次 resume 会把 **仍未结束的 worker 从节点开头重放** 到 `interrupt()`。第一次只恢复 shot 1 时，进入序列是 `[1, 2]` 再加 `[1, 2]`。第二次只恢复 shot 2 时，**已写完的 shot 1 不会重放**，只有 shot 2 再进一次。最终进入序列 `[1, 1, 2, 2, 2]`。
+5. 现有生产写法 `Command(resume={"decision": ..., "comment": ..., "redo_from": ...})` **不是** id 映射。键不是 32 位小写十六进制时，两条都 pending 会抛 `RuntimeError`（`multiple pending interrupts`），两条 id 都保持不变。
+
+另做了一次未写入测试的探针：`Command(resume={"0"*32: "ok"})` 不抛错，两条仍 pending，`done` 仍为空。默认没有打开 strict resume，未知 id 会被静默忽略。
 
 ## TDD 记录
 
-1. 先新增 `tests/test_content_enums_config.py`。
-2. RED：5 个测试均按预期失败，原因分别是枚举、配置字段和校验尚不存在。
-3. GREEN：完成最小实现后，目标测试 5/5 通过。
-4. 补全六个允许阶段的参数化覆盖后，全量测试 34/34 通过。
+本任务的交付物就是探针，没有对应的生产实现步骤。
 
-## 验证
-
-- `.\.venv\Scripts\python.exe -m pytest -v`：34 passed。
-- `git diff --check`：通过。
-- IDE lint：无错误。
-
-## 自审与关注点
-
-- 实现范围与 brief 一致，未移除旧 `CONTENT_BUNDLE` 路径。
-- 首次全量测试暴露既有事件排序在时间戳相同时可能不稳定；复跑通过，本任务未越界修改该逻辑。后续可用单调序号或确定性创建顺序消除该隐患。
-- 当前任务只定义并校验 `redo_from`；其在后续工作流中的实际回退语义应由 Slice B 后续任务接入。
-# Task 1 Report: Scaffold, Compose Postgres, Config, DB Bootstrap
-
-## Status
-
-DONE
-
-The requested scaffold, configuration, SQLAlchemy bootstrap, Compose definition, test, editable install, live PostgreSQL verification, and commits are complete.
-
-## Commit
-
-`b936e59 chore: scaffold project, postgres compose, and db settings`
-
-`4cb6abb fix: use IPv4 for local postgres connections`
-
-## Implementation
-
-- Added the Python 3.12 project metadata and Hatch src-layout package configuration in `pyproject.toml`.
-- Added the exact application/runtime dependencies and `dev` test dependencies from the task brief.
-- Added `.env.example` with the specified business DB, checkpoint DB, storage, host, and port defaults, using `127.0.0.1` to avoid Windows `localhost` IPv6 connection hangs.
-- Added PostgreSQL 16 Compose configuration with the specified credentials, published port, and health check.
-- Added `ai_video.config.Settings` and cached `get_settings()`.
-- Added SQLAlchemy `Base`, lazy engine/session factory bootstrap with a 10-second connection timeout, `init_db()`, and transactional `get_session()`.
-- Added package version, storage placeholder, setup/test README, and required integration tests.
-- Updated `.gitignore` to the task brief's specified entries.
-
-## TDD Evidence
-
-### RED
-
-Command:
+1. 先写契约测试并运行：2 passed。说明按 id 单镜 resume 第一次就成立，不需要 xfail，也不需要降级。
+2. RED：把「另一条仍 pending 时 `done` 还不可见」写进断言后失败，这是预期的错误假设：
 
 ```text
-python -m pytest tests/test_health_db.py -v
+assert mid.value["done"] == []
+E   assert [1] == []
 ```
 
-Result before implementation:
+框架在超步尚未全部结束时，已经把完成分支的 reducer 写入暴露出来。
+3. GREEN：改成 `done == [1]`，并锁住重放次数后：
 
 ```text
-ERROR tests/test_health_db.py
-ModuleNotFoundError: No module named 'ai_video'
-collected 0 items / 1 error
+tests/test_langgraph_fanout_resume.py::test_resume_one_of_two_interrupts_by_id PASSED
+tests/test_langgraph_fanout_resume.py::test_plain_resume_dict_is_not_an_interrupt_id_map PASSED
+2 passed in 0.26s
 ```
 
-This is the expected initial failure from the brief.
+输出没有 warning。
 
-### GREEN / Verification
+## 文件
 
-`uv` was unavailable, so the documented fallback was used:
+- 新增：`tests/test_langgraph_fanout_resume.py`
+- 未改：`pyproject.toml`、生产图、计划与 spec（未降级，不需要旁注「审核串行化」）
 
-```text
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-```
+## 自审
 
-Result: editable build and dependency installation completed successfully.
+- 测试断言的是真实控制流：两条 interrupt、只完成被点名的那条、id 稳定、第二次后两边都完成。不是 mock。
+- 重放次数把「未答分支会重入」和「已完成分支不会重入」分开锁住了。
+- `git diff --cached --check` 通过。测试提交时工作区是干净的。
+- 本报告覆盖了已跟踪的 `.superpowers/sdd/task-1-report.md`，因此工作区现在有这份未提交修改。brief 指定的提交只包含探针测试。
 
-Package/config verification:
+## 给后续任务的约束
 
-```text
-0.1.0 postgresql+psycopg://ai_video:ai_video@127.0.0.1:5432/ai_video
-```
+这些不是本次探针的失败，但计划原文容易用错。
 
-Final health test:
-
-```text
-tests/test_health_db.py::test_settings_have_database_url PASSED
-tests/test_health_db.py::test_init_db_connects PASSED
-2 passed in 0.34s
-```
-
-This confirms the settings contract and a real `SELECT 1` round trip through SQLAlchemy to the healthy PostgreSQL 16 Compose service.
-
-The controller confirmed `docker-postgres-1` healthy on port 5432. The current agent shell still does not expose `docker` on PATH, but the live database test passed and independently verifies service reachability.
-
-## Self-review
-
-- Confirmed files and values match the task brief.
-- Confirmed editable src-layout packaging imports `ai_video` successfully.
-- Confirmed `git diff --check` reports no whitespace errors.
-- Confirmed IDE diagnostics report no linter errors in changed Python files.
-- No unrelated product functionality was added.
-- Confirmed both required health tests pass against live PostgreSQL.
-- Confirmed the branch worktree is clean after both commits.
+1. **resume 的键是 `Interrupt.id`，不是 `shot_id`。** id 是 checkpoint namespace 的 xxh3，格式恰好是 `[0-9a-f]{32}`。带连字符的 UUID 不会被当成 id 映射，两条都 pending 时会直接报错。去掉连字符的 UUID 会被当成 id 映射，对不上就静默什么都不恢复。API 必须从 pending interrupt 里用 payload 的 `shot_id` 找到 `Interrupt.id`，再 `Command(resume={that_id: decision_payload})`。
+2. **`interrupt()` 所在节点会被重放。** 媒体提交如果写在 `interrupt()` 之前的同一个函数里，批准其中一镜会把其他仍 pending 的镜从节点开头再跑一遍。媒体节点必须先写完 output，审核 interrupt 单独成节点。
+3. **未知 id 默认不报错，也不会完成任何一镜。** 接口层要自己拒绝未知 id。核对时不要把 `get_state().interrupts` 全集当成 pending：1.2.9 可能把已完成任务留在里面。pending 是「还没有 result 的 task」上的 interrupt，或本次 `invoke` / `stream` 返回的 `.interrupts`。
+4. **依赖下限已改为 `langgraph>=1.2.0`。** 验证版本是 1.2.25。这只挡住解到 0.3.x，并不锁死 1.2.9 与 1.2.25 的 interrupt 表面差异，所以测试按上面的 pending 定义写。仓库没有锁文件，`>=1.2.0` 仍会在 1.x 内浮动。
 
 ## 评审修复
 
-- 在 `.gitignore` 中恢复 `.worktrees/`、`worktrees/` 和 `.superpowers/`，并保留 Task 1 中虚拟环境、环境文件、存储、缓存及构建产物等忽略项。
-- 将 README 的叙述性内容改为简体中文，并补充 PostgreSQL Compose 启动、复制 `.env`、安装依赖、执行测试及启动 Uvicorn 的命令。
+langgraph 1.2.25
 
-### 修复验证
+- `langgraph==1.2.25`
+- `langgraph-checkpoint==4.3.2`
+- `langgraph-prebuilt==1.1.3`
+- 解释器：`D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.venv\Scripts\python.exe`
 
-执行命令：
-
-```text
-.venv/Scripts/python.exe -m pytest tests/test_health_db.py -v
-```
-
-测试结果：
+上文「未改 pyproject」只描述 `16946a9`。本次把下限从 `langgraph>=0.3.0` 改为 `langgraph>=1.2.0`。resume 一镜之后，pending 改为无 `result` 的 task 上的 interrupt，并与 `invoke(..., version="v2").interrupts` 对齐，不再单靠 `get_state().interrupts`。按 id 恢复仍只完成被点名的一镜；第二次 resume 完成另一镜。未知但格式合法的 id（`"0"*32`）不抛错，两条都保持 pending，`done` 仍为空，两条 worker 会重放。
 
 ```text
-tests/test_health_db.py::test_settings_have_database_url PASSED
-tests/test_health_db.py::test_init_db_connects PASSED
-2 passed in 0.46s
+langgraph 1.2.25
+langgraph-checkpoint 4.3.2
+langgraph-prebuilt 1.1.3
+============================= test session starts =============================
+platform win32 -- Python 3.12.9, pytest-9.2.0, pluggy-1.7.0 -- D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.worktrees\feat-multi-shot-slice-d
+configfile: pyproject.toml
+plugins: anyio-4.16.0, langsmith-0.16.9
+collecting ... collected 3 items
+
+tests/test_langgraph_fanout_resume.py::test_resume_one_of_two_interrupts_by_id PASSED [ 33%]
+tests/test_langgraph_fanout_resume.py::test_plain_resume_dict_is_not_an_interrupt_id_map PASSED [ 66%]
+tests/test_langgraph_fanout_resume.py::test_unknown_interrupt_id_does_not_complete_either_shot PASSED [100%]
+
+============================== 3 passed in 0.32s ==============================
 ```

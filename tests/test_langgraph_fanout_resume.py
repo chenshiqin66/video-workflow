@@ -53,6 +53,22 @@ def _by_shot(interrupts) -> dict[int, object]:
     return {item.value["shot_number"]: item for item in interrupts}
 
 
+def _pending_interrupts(snapshot) -> tuple:
+    """仍需要人工输入的 interrupt。
+
+    1.2.25 读最新 checkpoint 时，``get_state().interrupts`` 已经丢掉已回答项。
+    1.2.9 可能把已完成任务的 interrupt 仍留在 ``snapshot.interrupts``。
+    可移植定义：属于「还没有 result」的 task 的 interrupt。
+    ``invoke`` / ``stream`` 返回的 ``.interrupts`` 同样只含真正 pending。
+    """
+    return tuple(
+        item
+        for task in snapshot.tasks
+        if task.result is None
+        for item in task.interrupts
+    )
+
+
 def test_resume_one_of_two_interrupts_by_id():
     _entered.clear()
     graph = _graph()
@@ -76,7 +92,10 @@ def test_resume_one_of_two_interrupts_by_id():
     assert len(mid.interrupts) == 1
     assert mid.interrupts[0].id == by_shot[2].id
     assert mid.interrupts[0].value == {"shot_number": 2}
-    assert [item.id for item in graph.get_state(config).interrupts] == [by_shot[2].id]
+    # 不用 snapshot.interrupts 全集判断 pending：1.2.9 会留下已完成任务。
+    pending = _pending_interrupts(graph.get_state(config))
+    assert {item.id for item in pending} == {by_shot[2].id}
+    assert {item.id for item in mid.interrupts} == {item.id for item in pending}
     # 已恢复分支的 reducer 写入在另一条仍 pending 时就已经可见。
     assert mid.value["done"] == [1]
     # 未答分支会随这次 resume 重放到 interrupt()，但不会消费 shot 1 的值。
@@ -88,6 +107,7 @@ def test_resume_one_of_two_interrupts_by_id():
         version="v2",
     )
     assert finished.interrupts == ()
+    assert _pending_interrupts(graph.get_state(config)) == ()
     assert graph.get_state(config).interrupts == ()
     assert sorted(finished.value["done"]) == [1, 2]
     assert graph.get_state(config).next == ()
@@ -115,6 +135,31 @@ def test_plain_resume_dict_is_not_an_interrupt_id_map():
             version="v2",
         )
 
-    assert {item.id for item in graph.get_state(config).interrupts} == {
+    assert {item.id for item in _pending_interrupts(graph.get_state(config))} == {
         item.id for item in started.interrupts
     }
+
+
+def test_unknown_interrupt_id_does_not_complete_either_shot():
+    """格式合法但不存在的 id 默认被静默忽略，不会把两条都完成。
+
+    未开 strict resume 时不抛 UnknownInterruptError。两条仍 pending，done 仍为空。
+    未结束的 worker 会重放到 interrupt()，但不会消费这个未知 id。
+    """
+    _entered.clear()
+    graph = _graph()
+    config = _config()
+    started = graph.invoke({"shots": [1, 2], "done": []}, config, version="v2")
+    unknown = "0" * 32
+    assert unknown not in {item.id for item in started.interrupts}
+    assert sorted(_entered) == [1, 2]
+
+    resumed = graph.invoke(Command(resume={unknown: "ok"}), config, version="v2")
+
+    pending = _pending_interrupts(graph.get_state(config))
+    started_ids = {item.id for item in started.interrupts}
+    assert {item.id for item in resumed.interrupts} == started_ids
+    assert {item.id for item in pending} == started_ids
+    assert resumed.value["done"] == []
+    # 两条都重放，但都停在 interrupt，没有写入 done。
+    assert sorted(_entered) == [1, 1, 2, 2]
