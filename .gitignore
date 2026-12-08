@@ -1,5 +1,3 @@
-.worktrees/
-worktrees/
 __pycache__/
 .pytest_cache/
 .venv/
@@ -10,4 +8,3 @@ storage/**
 .mypy_cache/
 dist/
 *.egg-info/
-.superpowers/
