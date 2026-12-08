@@ -1240,6 +1240,21 @@ def get_asset(session: Session, asset_id: uuid.UUID) -> Asset | None:
     return session.get(Asset, asset_id)
 
 
+def resolve_asset_file_path(storage_root: str, storage_uri: str) -> Path | None:
+    root = Path(storage_root).resolve()
+    raw = Path(storage_uri)
+    candidate = raw if raw.is_absolute() else root / raw
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
 def bind_slot_asset(
     session: Session, slot: ReferenceSlot, asset_id: uuid.UUID
 ) -> None:

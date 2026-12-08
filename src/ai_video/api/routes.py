@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import FileResponse
 from langgraph.graph import END
 from langgraph.types import Command
 from sqlalchemy import select
@@ -14,10 +15,12 @@ from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
     AudioStatus,
+    MediaType,
     ShotStatus,
     WorkflowRunStatus,
 )
 from ai_video.domain.models import (
+    Asset,
     GenerationJob,
     ReferenceSlot,
     Shot,
@@ -60,6 +63,7 @@ from ai_video.domain.services import (
     mark_run_failed,
     mark_shot_audio,
     mark_shot_status,
+    resolve_asset_file_path,
     serialize_shot,
     set_run_stage,
     start_run,
@@ -604,12 +608,54 @@ def read_shot_reference_slots(shot_id: uuid.UUID, session: SessionDep):
     )
 
 
+def _asset_file_media_type(asset: Asset) -> str:
+    if asset.mime_type:
+        return asset.mime_type
+    if asset.media_type in (MediaType.VIDEO, MediaType.COMPOSITION):
+        return "video/mp4"
+    if asset.media_type == MediaType.AUDIO:
+        return "audio/wav"
+    if asset.media_type == MediaType.IMAGE:
+        return "image/png"
+    return "application/octet-stream"
+
+
+def _asset_file_extension(media_type: str) -> str:
+    if media_type == "audio/wav":
+        return "wav"
+    if media_type == "image/png":
+        return "png"
+    return "mp4"
+
+
 @router.get("/assets/{asset_id}", response_model=AssetRead)
 def read_asset(asset_id: uuid.UUID, session: SessionDep):
     asset = get_asset(session, asset_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="素材不存在")
     return asset
+
+
+@router.get("/assets/{asset_id}/file")
+def read_asset_file(
+    asset_id: uuid.UUID,
+    session: SessionDep,
+    download: int = 0,
+):
+    asset = get_asset(session, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="素材不存在")
+    path = resolve_asset_file_path(
+        get_settings().storage_root, asset.storage_uri
+    )
+    if path is None:
+        raise HTTPException(status_code=404, detail="素材文件不存在")
+    media_type = _asset_file_media_type(asset)
+    headers: dict[str, str] = {}
+    if download == 1:
+        filename = f"{asset_id}.{_asset_file_extension(media_type)}"
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 @router.post("/projects/{project_id}/shot-reviews")
