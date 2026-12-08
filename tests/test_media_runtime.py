@@ -1,0 +1,240 @@
+import base64
+import json
+
+import httpx
+import pytest
+
+from ai_video.config import get_settings
+
+
+@pytest.fixture(autouse=True)
+def _clear_settings_cache():
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_mock_provider_writes_image(tmp_path):
+    from ai_video.media.providers.mock import MockMediaProvider
+
+    provider = MockMediaProvider()
+    out = tmp_path / "a.png"
+    task_id = provider.submit_image(prompt="cat", output_path=out)
+    assert out.exists()
+    assert out.stat().st_size > 0
+    assert provider.poll(provider_task_id=task_id) == "succeeded"
+
+
+def test_mock_provider_writes_video_and_poll_always_succeeds(tmp_path):
+    from ai_video.media.providers.mock import MockMediaProvider
+
+    provider = MockMediaProvider()
+    out = tmp_path / "nested" / "a.mp4"
+    task_id = provider.submit_video(
+        prompt="cat walks",
+        first_frame_uri="file://x",
+        output_path=out,
+    )
+    assert out.exists()
+    assert provider.poll(provider_task_id=task_id) == "succeeded"
+    assert provider.poll(provider_task_id="unknown") == "succeeded"
+
+
+def test_build_video_prompt_schema():
+    from ai_video.media.prompts import build_video_prompt
+
+    data = build_video_prompt(
+        shot={"shot_number": 1},
+        first_frame_uri="file://x",
+        storyboard_shot={"visual_description": "猫走路"},
+    )
+    assert data["schema_version"] == "1"
+    assert "prompt" in data
+    assert "猫走路" in data["prompt"]
+    assert "file://x" in data["prompt"]
+
+
+def test_build_video_prompt_includes_revision_note():
+    from ai_video.media.prompts import build_video_prompt
+
+    data = build_video_prompt(
+        shot={"shot_number": 1},
+        first_frame_uri="file://x",
+        storyboard_shot={"visual_description": "猫走路"},
+        revision_note="镜头再慢一点",
+    )
+    assert "镜头再慢一点" in data["prompt"]
+
+
+def test_get_media_provider_defaults_to_mock(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEDIA_MODE", "mock")
+    get_settings.cache_clear()
+    from ai_video.media.providers.mock import MockMediaProvider
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert isinstance(provider, MockMediaProvider)
+    out = tmp_path / "a.png"
+    task_id = provider.submit_image(prompt="cat", output_path=out)
+    assert out.exists()
+    assert provider.poll(provider_task_id=task_id) == "succeeded"
+
+
+def test_real_provider_requires_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEDIA_MODE", "real")
+    monkeypatch.setenv("IMAGE_API_KEY", "")
+    monkeypatch.setenv("VIDEO_API_KEY", "")
+    monkeypatch.setenv("IMAGE_API_BASE_URL", "https://img.test/generate")
+    monkeypatch.setenv("VIDEO_API_BASE_URL", "https://vid.test/generate")
+    get_settings.cache_clear()
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    with pytest.raises(RuntimeError, match="IMAGE_API_KEY"):
+        provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+    with pytest.raises(RuntimeError, match="VIDEO_API_KEY"):
+        provider.submit_video(
+            prompt="cat",
+            first_frame_uri="file://x",
+            output_path=tmp_path / "a.mp4",
+        )
+
+
+def _adapter(**overrides):
+    from ai_video.media.providers.http_adapter import HttpMediaProvider
+
+    params = {
+        "image_api_key": "img-key",
+        "image_api_base_url": "https://img.test/generate",
+        "image_api_model": "img-model",
+        "video_api_key": "vid-key",
+        "video_api_base_url": "https://vid.test/generate",
+        "video_api_model": "vid-model",
+        "retry_backoff": 0,
+    }
+    params.update(overrides)
+    return HttpMediaProvider(**params)
+
+
+def test_http_adapter_posts_image_and_writes_file(tmp_path):
+    payload = base64.b64encode(b"PNGDATA").decode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert str(request.url) == "https://img.test/generate"
+        assert request.headers["authorization"] == "Bearer img-key"
+        assert body == {"model": "img-model", "prompt": "cat"}
+        return httpx.Response(
+            200,
+            json={
+                "task_id": "task-img",
+                "status": "succeeded",
+                "content_base64": payload,
+            },
+        )
+
+    provider = _adapter(transport=httpx.MockTransport(handler))
+    out = tmp_path / "a.png"
+    task_id = provider.submit_image(prompt="cat", output_path=out)
+    assert task_id == "task-img"
+    assert out.read_bytes() == b"PNGDATA"
+    assert provider.poll(provider_task_id=task_id) == "succeeded"
+
+
+def test_http_adapter_posts_video_with_first_frame(tmp_path):
+    payload = base64.b64encode(b"MP4DATA").decode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert str(request.url) == "https://vid.test/generate"
+        assert request.headers["authorization"] == "Bearer vid-key"
+        assert body["prompt"] == "walk"
+        assert body["first_frame_uri"] == "file://frame.png"
+        assert body["model"] == "vid-model"
+        return httpx.Response(
+            200,
+            json={
+                "task_id": "task-vid",
+                "status": "succeeded",
+                "content_base64": payload,
+            },
+        )
+
+    provider = _adapter(transport=httpx.MockTransport(handler))
+    out = tmp_path / "a.mp4"
+    task_id = provider.submit_video(
+        prompt="walk",
+        first_frame_uri="file://frame.png",
+        output_path=out,
+    )
+    assert task_id == "task-vid"
+    assert out.read_bytes() == b"MP4DATA"
+
+
+def test_http_adapter_retries_5xx_twice_then_succeeds(tmp_path):
+    calls = 0
+    payload = base64.b64encode(b"OK").decode()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return httpx.Response(503, json={"error": "unavailable"})
+        return httpx.Response(
+            200,
+            json={
+                "task_id": "task-retry",
+                "status": "succeeded",
+                "content_base64": payload,
+            },
+        )
+
+    provider = _adapter(transport=httpx.MockTransport(handler))
+    out = tmp_path / "a.png"
+    task_id = provider.submit_image(prompt="cat", output_path=out)
+    assert task_id == "task-retry"
+    assert calls == 3
+    assert out.read_bytes() == b"OK"
+
+
+def test_http_adapter_fails_after_two_retries(tmp_path):
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(502, json={"error": "bad gateway"})
+
+    provider = _adapter(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.HTTPStatusError):
+        provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+    assert calls == 3
+    assert not (tmp_path / "a.png").exists()
+
+
+def test_http_adapter_does_not_retry_client_error(tmp_path):
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, json={"error": "bad prompt"})
+
+    provider = _adapter(transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.HTTPStatusError):
+        provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+    assert calls == 1
+
+
+def test_http_adapter_poll_maps_running_status(tmp_path):
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"task_id": "task-run", "status": "running"},
+        )
+
+    provider = _adapter(transport=httpx.MockTransport(handler))
+    task_id = provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+    assert task_id == "task-run"
+    assert provider.poll(provider_task_id=task_id) == "running"
+    assert not (tmp_path / "a.png").exists()
