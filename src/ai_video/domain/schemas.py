@@ -94,6 +94,20 @@ class WorkflowEventRead(OrmSchema):
     created_at: datetime
 
 
+class ShotRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    shot_number: int
+    duration_seconds: float | None
+    visual_description: str | None
+    dialogue_ref: str | None
+    status: ShotStatus
+    approved_video_asset_id: uuid.UUID | None
+    sort_order: int
+    created_at: datetime
+    updated_at: datetime
+
+
 class ProgressRead(BaseModel):
     project_id: uuid.UUID
     status: ProjectStatus
@@ -102,6 +116,7 @@ class ProgressRead(BaseModel):
     artifacts: list[ArtifactRead] = Field(default_factory=list)
     generation_jobs: list[GenerationJobRead] = Field(default_factory=list)
     events: list[WorkflowEventRead] = Field(default_factory=list)
+    shots: list[ShotRead] = Field(default_factory=list)
 
 
 class ReviewCreate(BaseModel):
@@ -124,20 +139,6 @@ class ReviewCreate(BaseModel):
         if self.decision == ReviewDecisionType.REJECT and self.redo_from is None:
             raise ValueError("redo_from is required when decision is reject")
         return self
-
-
-class ShotRead(OrmSchema):
-    id: uuid.UUID
-    project_id: uuid.UUID
-    shot_number: int
-    duration_seconds: float | None
-    visual_description: str | None
-    dialogue_ref: str | None
-    status: ShotStatus
-    approved_video_asset_id: uuid.UUID | None
-    sort_order: int
-    created_at: datetime
-    updated_at: datetime
 
 
 class ReferenceSlotRead(OrmSchema):

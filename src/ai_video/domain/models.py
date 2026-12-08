@@ -46,7 +46,12 @@ class Project(Base):
     title: Mapped[str] = mapped_column(String(255))
     source_prompt: Mapped[str] = mapped_column(Text)
     status: Mapped[ProjectStatus] = mapped_column(
-        Enum(ProjectStatus, values_callable=enum_values, native_enum=False),
+        Enum(
+            ProjectStatus,
+            values_callable=enum_values,
+            native_enum=False,
+            length=32,
+        ),
         default=ProjectStatus.CREATED,
     )
     target_duration: Mapped[int] = mapped_column(Integer, default=60)
@@ -71,7 +76,12 @@ class WorkflowRun(Base):
     )
     thread_id: Mapped[str] = mapped_column(String(255), unique=True)
     status: Mapped[WorkflowRunStatus] = mapped_column(
-        Enum(WorkflowRunStatus, values_callable=enum_values, native_enum=False),
+        Enum(
+            WorkflowRunStatus,
+            values_callable=enum_values,
+            native_enum=False,
+            length=32,
+        ),
         default=WorkflowRunStatus.RUNNING,
     )
     current_stage: Mapped[str] = mapped_column(String(100))
@@ -197,6 +207,13 @@ class Shot(Base):
 
 class ReferenceSlot(Base):
     __tablename__ = "reference_slots"
+    __table_args__ = (
+        UniqueConstraint(
+            "shot_id",
+            "slot_type",
+            name="uq_reference_slots_shot_id_slot_type",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     project_id: Mapped[uuid.UUID] = mapped_column(

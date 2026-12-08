@@ -1,0 +1,260 @@
+import uuid
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+from ai_video.db import SessionLocal, init_db
+from ai_video.domain.enums import (
+    MediaType,
+    ProjectStatus,
+    ReferenceSlotStatus,
+    ShotStatus,
+    WorkflowRunStatus,
+)
+from ai_video.domain.models import ReferenceSlot
+from ai_video.domain.services import (
+    ACTIVE_RUN_STATUSES,
+    ActiveRunExistsError,
+    bind_slot_asset,
+    build_progress,
+    create_asset,
+    create_project,
+    create_shot,
+    get_active_run,
+    get_asset,
+    get_or_create_first_frame_slot,
+    get_or_create_generation_job,
+    get_shot,
+    list_shots_for_project,
+    mark_shot_status,
+    media_job_idempotency_key,
+    set_run_stage,
+    start_run,
+)
+
+
+@pytest.fixture()
+def session():
+    init_db()
+    value = SessionLocal()
+    try:
+        yield value
+        value.commit()
+    finally:
+        value.rollback()
+        value.close()
+
+
+def test_media_job_idempotency_key_includes_shot_kind_and_generation():
+    run_id = uuid.uuid4()
+    assert (
+        media_job_idempotency_key(run_id, "image", 2)
+        == f"{run_id}:shot1:image:gen2"
+    )
+    assert (
+        media_job_idempotency_key(run_id, "video", 1)
+        == f"{run_id}:shot1:video:gen1"
+    )
+    with pytest.raises(ValueError):
+        media_job_idempotency_key(run_id, "audio", 1)
+
+
+def test_generation_job_reuses_same_idempotency_key(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    run = start_run(session, project.id)
+    session.flush()
+    key = media_job_idempotency_key(run.id, "image", 1)
+
+    first, created_first = get_or_create_generation_job(
+        session,
+        project_id=project.id,
+        workflow_run_id=run.id,
+        job_type="image",
+        idempotency_key=key,
+        provider="mock",
+    )
+    second, created_second = get_or_create_generation_job(
+        session,
+        project_id=project.id,
+        workflow_run_id=run.id,
+        job_type="image",
+        idempotency_key=key,
+        provider="mock",
+    )
+    video, created_video = get_or_create_generation_job(
+        session,
+        project_id=project.id,
+        workflow_run_id=run.id,
+        job_type="video",
+        idempotency_key=media_job_idempotency_key(run.id, "video", 1),
+        provider="mock",
+    )
+
+    assert created_first is True
+    assert created_second is False
+    assert created_video is True
+    assert first.id == second.id
+    assert first.id != video.id
+    assert first.job_type == "image"
+    assert first.provider == "mock"
+    assert first.idempotency_key == key
+    assert video.job_type == "video"
+
+
+def test_awaiting_shot_review_is_active_and_blocks_another_run(session):
+    assert WorkflowRunStatus.AWAITING_SHOT_REVIEW in ACTIVE_RUN_STATUSES
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    run = start_run(session, project.id)
+    session.flush()
+    set_run_stage(
+        session,
+        run,
+        "await_shot_review",
+        WorkflowRunStatus.AWAITING_SHOT_REVIEW,
+    )
+
+    assert run.finished_at is None
+    assert project.status == ProjectStatus.AWAITING_SHOT_REVIEW
+    assert get_active_run(session, project.id) == run
+    with pytest.raises(ActiveRunExistsError):
+        start_run(session, project.id)
+
+
+def test_shot_approved_finishes_run_but_content_approved_still_does(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    run = start_run(session, project.id)
+    session.flush()
+
+    set_run_stage(
+        session,
+        run,
+        "mark_shot_approved",
+        WorkflowRunStatus.SHOT_APPROVED,
+    )
+    assert run.finished_at is not None
+    assert project.status == ProjectStatus.SHOT_APPROVED
+    assert get_active_run(session, project.id) is None
+
+    set_run_stage(
+        session,
+        run,
+        "mark_content_approved",
+        WorkflowRunStatus.CONTENT_APPROVED,
+    )
+    assert run.finished_at is not None
+    assert project.status == ProjectStatus.CONTENT_APPROVED
+
+    set_run_stage(
+        session,
+        run,
+        "materialize_shot_1",
+        WorkflowRunStatus.RUNNING,
+    )
+    assert run.finished_at is None
+
+
+def test_shot_slot_and_asset_services(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+
+    shot = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=1,
+        duration_seconds=3.0,
+        visual_description="晨光中的猫",
+        dialogue_ref="line-1",
+        sort_order=1,
+    )
+    later = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=2,
+        sort_order=2,
+    )
+    session.flush()
+
+    assert get_shot(session, shot.id) == shot
+    assert get_shot(session, uuid.uuid4()) is None
+    assert list_shots_for_project(session, project.id) == [shot, later]
+
+    slot, created = get_or_create_first_frame_slot(
+        session,
+        project_id=project.id,
+        shot_id=shot.id,
+    )
+    again, created_again = get_or_create_first_frame_slot(
+        session,
+        project_id=project.id,
+        shot_id=shot.id,
+    )
+    assert created is True
+    assert created_again is False
+    assert slot.id == again.id
+    assert slot.slot_type == "first_frame"
+    assert slot.required is True
+    assert slot.status == ReferenceSlotStatus.MISSING
+
+    asset = create_asset(
+        session,
+        project_id=project.id,
+        media_type=MediaType.IMAGE,
+        storage_uri="storage/frame.png",
+        mime_type="image/png",
+        width=1920,
+        height=1080,
+    )
+    session.flush()
+    assert get_asset(session, asset.id) == asset
+    assert get_asset(session, uuid.uuid4()) is None
+
+    bind_slot_asset(session, slot, asset.id)
+    assert slot.selected_asset_id == asset.id
+    assert slot.status == ReferenceSlotStatus.READY
+
+    mark_shot_status(
+        session,
+        shot,
+        ShotStatus.APPROVED,
+        approved_video_asset_id=asset.id,
+    )
+    assert shot.status == ShotStatus.APPROVED
+    assert shot.approved_video_asset_id == asset.id
+
+    mark_shot_status(session, shot, ShotStatus.AWAITING_REVIEW)
+    assert shot.status == ShotStatus.AWAITING_REVIEW
+    assert shot.approved_video_asset_id == asset.id
+
+    progress = build_progress(session, project.id)
+    assert [item.id for item in progress.shots] == [shot.id, later.id]
+
+
+def test_duplicate_first_frame_slot_is_rejected(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    shot = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=1,
+        sort_order=1,
+    )
+    session.flush()
+    get_or_create_first_frame_slot(
+        session,
+        project_id=project.id,
+        shot_id=shot.id,
+    )
+    with pytest.raises(IntegrityError):
+        with session.begin_nested():
+            session.add(
+                ReferenceSlot(
+                    project_id=project.id,
+                    shot_id=shot.id,
+                    slot_type="first_frame",
+                    required=True,
+                )
+            )
+            session.flush()

@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import Select, func, select
 from sqlalchemy.exc import IntegrityError
@@ -10,15 +10,21 @@ from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
     GenerationJobStatus,
+    MediaType,
     ProjectStatus,
+    ReferenceSlotStatus,
     ReviewDecisionType,
+    ShotStatus,
     WorkflowRunStatus,
 )
 from ai_video.domain.models import (
     Artifact,
+    Asset,
     GenerationJob,
     Project,
+    ReferenceSlot,
     ReviewDecision,
+    Shot,
     WorkflowEvent,
     WorkflowRun,
 )
@@ -26,6 +32,7 @@ from ai_video.domain.schemas import (
     ArtifactRead,
     GenerationJobRead,
     ProgressRead,
+    ShotRead,
     WorkflowEventRead,
     WorkflowRunRead,
 )
@@ -34,7 +41,17 @@ from ai_video.domain.schemas import (
 ACTIVE_RUN_STATUSES = (
     WorkflowRunStatus.RUNNING,
     WorkflowRunStatus.AWAITING_REVIEW,
+    WorkflowRunStatus.AWAITING_SHOT_REVIEW,
 )
+
+TERMINAL_RUN_STATUSES = (
+    WorkflowRunStatus.CONTENT_APPROVED,
+    WorkflowRunStatus.SHOT_APPROVED,
+    WorkflowRunStatus.READY_FOR_COMPOSE,
+    WorkflowRunStatus.FAILED,
+)
+
+FIRST_FRAME_SLOT_TYPE = "first_frame"
 
 ROLE_TO_ARTIFACT_TYPE: dict[str, ArtifactType] = {
     "brief": ArtifactType.CREATIVE_BRIEF,
@@ -147,11 +164,7 @@ def set_run_stage(
 ) -> None:
     run.current_stage = stage
     run.status = status
-    if status in (
-        WorkflowRunStatus.CONTENT_APPROVED,
-        WorkflowRunStatus.READY_FOR_COMPOSE,
-        WorkflowRunStatus.FAILED,
-    ):
+    if status in TERMINAL_RUN_STATUSES:
         run.finished_at = datetime.now(timezone.utc)
     else:
         run.finished_at = None
@@ -401,13 +414,26 @@ def create_review(
     return review
 
 
-def get_or_create_mock_media_job(
+def media_job_idempotency_key(
+    workflow_run_id: uuid.UUID,
+    kind: Literal["image", "video"],
+    generation: int,
+) -> str:
+    if kind not in ("image", "video"):
+        raise ValueError(f"媒体任务类型必须是 image 或 video：{kind}")
+    return f"{workflow_run_id}:shot1:{kind}:gen{generation}"
+
+
+def get_or_create_generation_job(
     session: Session,
     *,
     project_id: uuid.UUID,
     workflow_run_id: uuid.UUID,
+    job_type: str,
     idempotency_key: str,
+    provider: str,
 ) -> tuple[GenerationJob, bool]:
+    session.flush()
     existing = session.scalar(
         select(GenerationJob).where(
             GenerationJob.idempotency_key == idempotency_key
@@ -420,11 +446,10 @@ def get_or_create_mock_media_job(
         id=uuid.uuid4(),
         project_id=project_id,
         workflow_run_id=workflow_run_id,
-        job_type="mock_video",
+        job_type=job_type,
         status=GenerationJobStatus.SUBMITTED,
         idempotency_key=idempotency_key,
-        provider="mock",
-        provider_task_id=f"mock-{uuid.uuid4()}",
+        provider=provider,
     )
     try:
         # 唯一键处理跨会话并发；保存点避免破坏调用者的整个事务。
@@ -441,6 +466,161 @@ def get_or_create_mock_media_job(
             raise
         return existing, False
     return job, True
+
+
+def get_or_create_mock_media_job(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    workflow_run_id: uuid.UUID,
+    idempotency_key: str,
+) -> tuple[GenerationJob, bool]:
+    job, created = get_or_create_generation_job(
+        session,
+        project_id=project_id,
+        workflow_run_id=workflow_run_id,
+        job_type="mock_video",
+        idempotency_key=idempotency_key,
+        provider="mock",
+    )
+    if created and not job.provider_task_id:
+        job.provider_task_id = f"mock-{uuid.uuid4()}"
+    return job, created
+
+
+def create_shot(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    shot_number: int,
+    sort_order: int | None = None,
+    duration_seconds: float | None = None,
+    visual_description: str | None = None,
+    dialogue_ref: str | None = None,
+    status: ShotStatus = ShotStatus.PENDING,
+) -> Shot:
+    shot = Shot(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        shot_number=shot_number,
+        duration_seconds=duration_seconds,
+        visual_description=visual_description,
+        dialogue_ref=dialogue_ref,
+        status=status,
+        sort_order=shot_number if sort_order is None else sort_order,
+    )
+    session.add(shot)
+    return shot
+
+
+def get_shot(session: Session, shot_id: uuid.UUID) -> Shot | None:
+    return session.get(Shot, shot_id)
+
+
+def list_shots_for_project(
+    session: Session, project_id: uuid.UUID
+) -> list[Shot]:
+    session.flush()
+    return list(
+        session.scalars(
+            select(Shot)
+            .where(Shot.project_id == project_id)
+            .order_by(Shot.sort_order, Shot.shot_number, Shot.id)
+        )
+    )
+
+
+def get_or_create_first_frame_slot(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    shot_id: uuid.UUID,
+) -> tuple[ReferenceSlot, bool]:
+    session.flush()
+    existing = session.scalar(
+        select(ReferenceSlot).where(
+            ReferenceSlot.shot_id == shot_id,
+            ReferenceSlot.slot_type == FIRST_FRAME_SLOT_TYPE,
+        )
+    )
+    if existing is not None:
+        return existing, False
+
+    slot = ReferenceSlot(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        shot_id=shot_id,
+        slot_type=FIRST_FRAME_SLOT_TYPE,
+        required=True,
+        status=ReferenceSlotStatus.MISSING,
+    )
+    try:
+        with session.begin_nested():
+            session.add(slot)
+            session.flush()
+    except IntegrityError:
+        existing = session.scalar(
+            select(ReferenceSlot).where(
+                ReferenceSlot.shot_id == shot_id,
+                ReferenceSlot.slot_type == FIRST_FRAME_SLOT_TYPE,
+            )
+        )
+        if existing is None:
+            raise
+        return existing, False
+    return slot, True
+
+
+def create_asset(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    media_type: MediaType,
+    storage_uri: str,
+    mime_type: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    duration_seconds: float | None = None,
+    created_by_job_id: uuid.UUID | None = None,
+) -> Asset:
+    asset = Asset(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        media_type=media_type,
+        storage_uri=storage_uri,
+        mime_type=mime_type,
+        width=width,
+        height=height,
+        duration_seconds=duration_seconds,
+        created_by_job_id=created_by_job_id,
+    )
+    session.add(asset)
+    return asset
+
+
+def get_asset(session: Session, asset_id: uuid.UUID) -> Asset | None:
+    return session.get(Asset, asset_id)
+
+
+def bind_slot_asset(
+    session: Session, slot: ReferenceSlot, asset_id: uuid.UUID
+) -> None:
+    slot.selected_asset_id = asset_id
+    slot.status = ReferenceSlotStatus.READY
+    session.flush()
+
+
+def mark_shot_status(
+    session: Session,
+    shot: Shot,
+    status: ShotStatus,
+    *,
+    approved_video_asset_id: uuid.UUID | None = None,
+) -> None:
+    shot.status = status
+    if approved_video_asset_id is not None:
+        shot.approved_video_asset_id = approved_video_asset_id
+    session.flush()
 
 
 def mark_job_succeeded(
@@ -497,6 +677,7 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
             .order_by(WorkflowEvent.created_at, WorkflowEvent.id)
         )
     )
+    shots = list_shots_for_project(session, project_id)
     return ProgressRead(
         project_id=project.id,
         status=project.status,
@@ -507,4 +688,5 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
             GenerationJobRead.model_validate(item) for item in jobs
         ],
         events=[WorkflowEventRead.model_validate(item) for item in events],
+        shots=[ShotRead.model_validate(item) for item in shots],
     )

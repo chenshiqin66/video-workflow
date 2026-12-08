@@ -45,6 +45,22 @@ def ensure_schema(engine: Engine | None = None) -> None:
                 "ON artifacts (created_by_task_id)"
             )
         )
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "uq_reference_slots_shot_id_slot_type "
+                "ON reference_slots (shot_id, slot_type)"
+            )
+        )
+        # create_all 不会放宽已有 varchar；awaiting_shot_review 长度为 20。
+        connection.execute(
+            text("ALTER TABLE projects ALTER COLUMN status TYPE VARCHAR(32)")
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE workflow_runs ALTER COLUMN status TYPE VARCHAR(32)"
+            )
+        )
 
 
 def get_session() -> Generator[Session, None, None]:
