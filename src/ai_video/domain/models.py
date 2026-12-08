@@ -21,6 +21,7 @@ from ai_video.db import Base
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    AudioStatus,
     GenerationJobStatus,
     MediaType,
     ProjectStatus,
@@ -203,6 +204,11 @@ class Shot(Base):
     approved_video_asset_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, nullable=True
     )
+    audio_status: Mapped[AudioStatus] = mapped_column(
+        Enum(AudioStatus, values_callable=enum_values, native_enum=False),
+        default=AudioStatus.PENDING,
+    )
+    audio_asset_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now

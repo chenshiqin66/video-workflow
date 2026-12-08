@@ -79,3 +79,12 @@ class ReferenceSlotStatus(str, enum.Enum):
 class MediaType(str, enum.Enum):
     IMAGE = "image"
     VIDEO = "video"
+    AUDIO = "audio"
+
+
+class AudioStatus(str, enum.Enum):
+    PENDING = "pending"
+    GENERATING = "generating"
+    READY = "ready"
+    SKIPPED = "skipped"
+    FAILED = "failed"
