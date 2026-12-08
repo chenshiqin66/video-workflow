@@ -1,23 +1,37 @@
-# 任务 7 Slice B DoD 验收报告
+# Task 7 报告：集成测试与 README 对齐 shot_approved
 
-## 结论
+## Status
 
-切片 B 已完成实现验收，设计规格状态已更新为“已实现，待合并”。
+DONE
 
-## DoD 复核
+## Commit
 
-- 内容主图包含六个内容节点、总审节点与 `content_approved` 终态。
-- 正常批准、指定 `redo_from` 驳回重做、进程重启恢复、活动运行 409、失败后重开及内容节点幂等均有测试覆盖。
-- 主图未注册旧媒体节点，集成测试同时断言内容链不创建 `GenerationJob`。
-- Research Artifact 由内容 Provider 生成；源码未接入真实搜索服务。
-- 默认 mock 与可配置 OpenAI 兼容 real Provider 均已实现，README 与 `.env.example` 已更新。
+`feat: 对齐集成测试与 README 至 shot_approved 闭环`
 
-## 验证记录
+## 做了什么
 
-- 使用 `.venv` 执行 `python -m pytest`：`53 passed in 6.37s`。
-- 首次测试被数据库中一组重复 `created_by_task_id` 阻塞；仅删除重复组中的一条多余 Artifact 后通过，未重置容器、未删除任何卷。
-- `git diff --check`：通过。
+- 集成测试主路径改到终态 `shot_approved`。Happy path 断言 Shot、first_frame Slot `ready`、image 与 video Asset、对应 Job，以及内容审和镜头审两条 `ReviewDecision`。
+- `content_approved` 只作为事件出现一次。项目 / Run 成功状态是 `shot_approved`。
+- 镜头审 `redo_from=video` 重跑后保留原首帧，视频键变为 `gen1`，再批准。`redo_from=first_frame` 重跑图和视频，槽位换成新图，再批准。
+- 镜头审关口用新的 `create_app()` / `TestClient` 恢复并批准，Job 键不增加。
+- 首次提交的幂等：image/video 各一条，键为 `{run_id}:shot1:{kind}:gen0`，`*_job_submitted` 各一次，没有 `*_job_reused`。
+- 内容链驳回重做、重复 run 409、错关口 409、镜头审 422 仍在。
+- 误导性用例名已换掉：`test_happy_path_approves_content_chain_without_generation_job` → `test_happy_path_reaches_shot_approved`；内容审重启用例改为 `test_restart_resumes_content_review_with_new_app`。
+- `@pytest.mark.media` 的真媒体用例在 `MEDIA_MODE` 不是 `real` 时跳过。`pyproject.toml` 登记了该 marker。
+- README 写明终态 `shot_approved`、`MEDIA_MODE`、`/reviews` 与 `/shot-reviews` 分流，以及 `content_approved` 是事件而不是成功终态。
+- `.env.example` 已含 `MEDIA_MODE` 与 `IMAGE_*` / `VIDEO_*`，本次未改。
+- `tests/test_workflow_unit.py` 的主路径终态已是 `shot_approved`，本次未改。
 
-## 范围说明
+## 测试
 
-源码仍保留切片 A 的媒体兼容方法和查询 API，但它们未注册到切片 B 主图，不属于内容主路径。
+`pytest tests -q --basetemp tests/.tmp-pytest`：94 passed，1 skipped（真媒体）。
+
+裸 `pytest tests -q` 的用例同样全部通过，但会话结束清理 `pytest-current` 时遇到 Windows `WinError 5` 拒绝访问，进程退出码为 1。这是临时目录权限，不是断言失败。
+
+## 自审
+
+- 集成测试里的幂等是「跑完一次只有一条 job、一个 submitted 事件」。节点被第二次直接调用时不插新行，仍由单元测试 `test_image_job_idempotent_on_replay` 覆盖。API 没有重放 submit 的入口。
+- 镜头审重启是新的 app 实例读同一 Postgres checkpoint，不是杀掉操作系统进程后再拉起。
+- 真媒体 skip 看的是进程环境变量 `MEDIA_MODE`，不看 `.env`。只改 `.env` 再跑 `-m media` 仍会跳过。应用本身的 Settings 会读 `.env`。
+- 等待镜头审时，镜头读模型仍没有当前视频素材 id。通过之后才有 `approved_video_asset_id`。审视频得从 Job 或事件反查。
+- `WorkflowNodes.mark_content_approved` 还在类上，对应单元测试仍会把 Run 写成 `content_approved`。主图没有这条边。

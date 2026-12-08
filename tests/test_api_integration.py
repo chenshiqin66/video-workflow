@@ -1,6 +1,8 @@
+import os
 import uuid
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
@@ -49,6 +51,105 @@ def _artifact_by_type(artifacts: list[dict], artifact_type: str) -> dict:
     return matches[0]
 
 
+def _progress(client: TestClient, project_id: str) -> dict:
+    response = client.get(f"/api/v1/projects/{project_id}/progress")
+    assert response.status_code == 200
+    return response.json()
+
+
+def _event_count(events: list[dict], event_type: str) -> int:
+    return sum(1 for event in events if event["event_type"] == event_type)
+
+
+def _idempotency_keys(progress: dict, job_type: str) -> list[str]:
+    return sorted(
+        job["idempotency_key"]
+        for job in progress["generation_jobs"]
+        if job["job_type"] == job_type
+    )
+
+
+def _run_to_content_review(client: TestClient, label: str) -> str:
+    project = _create_project(client, label)
+    project_id = project["id"]
+    started = client.post(f"/api/v1/projects/{project_id}/runs")
+    assert started.status_code == 201
+    progress = _progress(client, project_id)
+    assert progress["status"] == "awaiting_review"
+    assert progress["current_stage"] == "await_content_review"
+    return project_id
+
+
+def _approve_content(client: TestClient, project_id: str) -> None:
+    review = client.post(
+        f"/api/v1/projects/{project_id}/reviews",
+        json={"decision": "approve", "comment": None},
+    )
+    assert review.status_code == 200
+
+
+def _run_to_shot_review(client: TestClient, label: str) -> str:
+    project_id = _run_to_content_review(client, label)
+    _approve_content(client, project_id)
+    waiting = _progress(client, project_id)
+    assert waiting["status"] == "awaiting_shot_review"
+    assert waiting["current_stage"] == "await_shot_review"
+    assert waiting["workflow_run"]["status"] == "awaiting_shot_review"
+    return project_id
+
+
+def _first_frame(client: TestClient, shot_id: str) -> dict:
+    slots = client.get(f"/api/v1/shots/{shot_id}/reference-slots")
+    assert slots.status_code == 200
+    body = slots.json()
+    assert len(body) == 1
+    assert body[0]["slot_type"] == "first_frame"
+    assert body[0]["status"] == "ready"
+    assert body[0]["selected_asset_id"]
+    return body[0]
+
+
+def _assert_media_bundle(client: TestClient, progress: dict) -> None:
+    """镜头已通过：一支镜头、首帧槽 ready、image 与 video 素材和任务都在。"""
+    assert progress["status"] == "shot_approved"
+    assert progress["current_stage"] == "shot_approved"
+    assert progress["workflow_run"]["status"] == "shot_approved"
+    assert len(progress["shots"]) == 1
+    shot = progress["shots"][0]
+    assert shot["status"] == "approved"
+    assert shot["shot_number"] == 1
+    assert shot["approved_video_asset_id"]
+
+    slot = _first_frame(client, shot["id"])
+    image_asset = client.get(f"/api/v1/assets/{slot['selected_asset_id']}")
+    video_asset = client.get(
+        f"/api/v1/assets/{shot['approved_video_asset_id']}"
+    )
+    assert image_asset.status_code == 200
+    assert video_asset.status_code == 200
+    assert image_asset.json()["media_type"] == "image"
+    assert video_asset.json()["media_type"] == "video"
+    assert image_asset.json()["project_id"] == progress["project_id"]
+    assert video_asset.json()["project_id"] == progress["project_id"]
+
+    run_id = progress["workflow_run"]["id"]
+    assert _idempotency_keys(progress, "image")
+    assert _idempotency_keys(progress, "video")
+    assert all(
+        key.startswith(f"{run_id}:shot1:")
+        for key in (
+            _idempotency_keys(progress, "image")
+            + _idempotency_keys(progress, "video")
+        )
+    )
+    assert {
+        item["status"]
+        for item in progress["artifacts"]
+        if item["artifact_type"] in CONTENT_TYPES
+        and item["status"] != "superseded"
+    } == {"approved"}
+
+
 def test_create_project():
     app = create_app()
     with TestClient(app) as client:
@@ -58,7 +159,7 @@ def test_create_project():
         assert get_response.status_code == 200
 
 
-def test_happy_path_approves_content_chain_without_generation_job():
+def test_happy_path_reaches_shot_approved():
     app = create_app()
     with TestClient(app) as client:
         project = _create_project(client, "Happy")
@@ -67,10 +168,9 @@ def test_happy_path_approves_content_chain_without_generation_job():
 
         run = client.post(f"/api/v1/projects/{project_id}/runs")
         assert run.status_code == 201
+        run_id = run.json()["id"]
 
-        progress = client.get(f"/api/v1/projects/{project_id}/progress")
-        assert progress.status_code == 200
-        awaiting = progress.json()
+        awaiting = _progress(client, project_id)
         assert awaiting["status"] == "awaiting_review"
         assert awaiting["current_stage"] == "await_content_review"
         assert {item["artifact_type"] for item in awaiting["artifacts"]} == (
@@ -84,28 +184,36 @@ def test_happy_path_approves_content_chain_without_generation_job():
             "storyboard",
         )
 
-        review = client.post(
-            f"/api/v1/projects/{project_id}/reviews",
-            json={"decision": "approve", "comment": None},
-        )
-        assert review.status_code == 200
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["current_stage"] == "await_shot_review"
+        assert _event_count(waiting["events"], "content_approved") == 1
+        assert _event_count(waiting["events"], "shot_approved") == 0
+        assert waiting["shots"][0]["status"] == "awaiting_review"
+        assert _idempotency_keys(waiting, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(waiting, "video") == [
+            f"{run_id}:shot1:video:gen0"
+        ]
 
-        completed = client.get(f"/api/v1/projects/{project_id}/progress")
-        assert completed.status_code == 200
-        completed_body = completed.json()
-        # 内容批准后进入媒体并停在镜头审；shot_approved 闭环留给任务 7。
-        assert completed_body["status"] == "awaiting_shot_review"
-        assert completed_body["current_stage"] == "await_shot_review"
-        assert completed_body["workflow_run"]["status"] == "awaiting_shot_review"
-        assert {
-            job["job_type"] for job in completed_body["generation_jobs"]
-        } >= {"image", "video"}
-        assert {
-            item["status"]
-            for item in completed_body["artifacts"]
-            if item["artifact_type"] in CONTENT_TYPES
-        } == {"approved"}
+        approved = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": "镜头通过"},
+        )
+        assert approved.status_code == 200
+
+        completed_body = _progress(client, project_id)
+        _assert_media_bundle(client, completed_body)
+        assert completed_body["shots"][0]["status"] == "approved"
         assert _generation_job_count() > jobs_before
+        assert _idempotency_keys(completed_body, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(completed_body, "video") == [
+            f"{run_id}:shot1:video:gen0"
+        ]
 
         artifacts = client.get(f"/api/v1/projects/{project_id}/artifacts")
         assert artifacts.status_code == 200
@@ -130,26 +238,45 @@ def test_happy_path_approves_content_chain_without_generation_job():
             for event in events
         )
         assert all(event["project_id"] == project_id for event in events)
-        assert all(event["workflow_run_id"] == run.json()["id"] for event in events)
-        event_types = {event["event_type"] for event in events}
+        assert all(event["workflow_run_id"] == run_id for event in events)
         assert {
             "run_started",
             "content_ready",
             "content_review_approved",
             "content_approved",
-        } <= event_types
-        assert "completed" not in event_types
-        assert "shot_approved" not in event_types
+            "shot_materialized",
+            "image_job_submitted",
+            "video_job_submitted",
+            "shot_approved",
+        } <= {event["event_type"] for event in events}
+        assert _event_count(events, "content_approved") == 1
+        assert _event_count(events, "shot_approved") == 1
+        assert _event_count(events, "image_job_submitted") == 1
+        assert _event_count(events, "video_job_submitted") == 1
+        assert _event_count(events, "image_job_reused") == 0
+        assert _event_count(events, "video_job_reused") == 0
+        assert "completed" not in {event["event_type"] for event in events}
 
         with SessionLocal() as session:
-            decision = session.scalar(
-                select(ReviewDecision).where(
-                    ReviewDecision.workflow_run_id
-                    == uuid.UUID(run.json()["id"])
+            decisions = list(
+                session.scalars(
+                    select(ReviewDecision).where(
+                        ReviewDecision.workflow_run_id == uuid.UUID(run_id)
+                    )
                 )
             )
-        assert decision is not None
-        assert str(decision.target_id) == storyboard["id"]
+        content_decisions = [
+            item for item in decisions if item.target_type == "artifact"
+        ]
+        shot_decisions = [
+            item for item in decisions if item.target_type == "shot"
+        ]
+        assert len(content_decisions) == 1
+        assert str(content_decisions[0].target_id) == storyboard["id"]
+        assert len(shot_decisions) == 1
+        assert str(shot_decisions[0].target_id) == (
+            completed_body["shots"][0]["id"]
+        )
 
 
 def test_reject_requires_redo_from():
@@ -249,6 +376,7 @@ def test_reject_redoes_story_and_downstream_then_approves():
         ).json()
         assert completed["status"] == "awaiting_shot_review"
         assert completed["current_stage"] == "await_shot_review"
+        assert completed["workflow_run"]["status"] == "awaiting_shot_review"
         assert {
             job["job_type"] for job in completed["generation_jobs"]
         } >= {"image", "video"}
@@ -260,9 +388,10 @@ def test_reject_redoes_story_and_downstream_then_approves():
             and item["status"] != "superseded"
         } == {"approved"}
         events = completed["events"]
-        assert "content_rejected" in {
-            event["event_type"] for event in events
-        }
+        event_types = {event["event_type"] for event in events}
+        assert "content_rejected" in event_types
+        assert _event_count(events, "content_approved") == 1
+        assert _event_count(events, "shot_approved") == 0
 
 
 def test_duplicate_run_returns_409():
@@ -359,7 +488,7 @@ def test_review_resume_failure_marks_failed_without_recording_decision():
         assert retry.json()["id"] != run_id
 
 
-def test_restart_resume_with_new_app_instance():
+def test_restart_resumes_content_review_with_new_app():
     first_app = create_app()
     with TestClient(first_app) as first_client:
         project = _create_project(first_client, "Restart")
@@ -388,25 +517,6 @@ def test_restart_resume_with_new_app_instance():
         assert {
             job["job_type"] for job in completed["generation_jobs"]
         } >= {"image", "video"}
-
-
-def _run_to_content_review(client: TestClient, label: str) -> str:
-    project = _create_project(client, label)
-    project_id = project["id"]
-    started = client.post(f"/api/v1/projects/{project_id}/runs")
-    assert started.status_code == 201
-    progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
-    assert progress["status"] == "awaiting_review"
-    assert progress["current_stage"] == "await_content_review"
-    return project_id
-
-
-def _approve_content(client: TestClient, project_id: str) -> None:
-    review = client.post(
-        f"/api/v1/projects/{project_id}/reviews",
-        json={"decision": "approve", "comment": None},
-    )
-    assert review.status_code == 200
 
 
 def test_shot_review_on_content_gate_conflicts():
@@ -563,3 +673,249 @@ def test_shot_asset_reads_and_shot_review_approve():
         assert decision is not None
         assert str(decision.target_id) == shot_id
         assert decision.decision.value == "approve"
+
+
+def test_reject_video_keeps_first_frame_then_approves():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "RejectVideo")
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        shot_id = waiting["shots"][0]["id"]
+        first_frame_id = _first_frame(client, shot_id)["selected_asset_id"]
+        assert _idempotency_keys(waiting, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(waiting, "video") == [
+            f"{run_id}:shot1:video:gen0"
+        ]
+
+        rejected = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={
+                "decision": "reject",
+                "comment": "改镜头",
+                "redo_from": "video",
+            },
+        )
+        assert rejected.status_code == 200
+
+        retried = _progress(client, project_id)
+        assert retried["status"] == "awaiting_shot_review"
+        assert retried["current_stage"] == "await_shot_review"
+        assert _first_frame(client, shot_id)["selected_asset_id"] == (
+            first_frame_id
+        )
+        assert _idempotency_keys(retried, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(retried, "video") == [
+            f"{run_id}:shot1:video:gen0",
+            f"{run_id}:shot1:video:gen1",
+        ]
+        assert _event_count(retried["events"], "image_job_submitted") == 1
+        assert _event_count(retried["events"], "video_job_submitted") == 2
+        assert _event_count(retried["events"], "shot_rejected") == 1
+
+        approved = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": None},
+        )
+        assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        _assert_media_bundle(client, completed)
+        assert _first_frame(client, shot_id)["selected_asset_id"] == (
+            first_frame_id
+        )
+        video_job = next(
+            job
+            for job in completed["generation_jobs"]
+            if job["idempotency_key"] == f"{run_id}:shot1:video:gen1"
+        )
+        video_asset = client.get(
+            f"/api/v1/assets/{completed['shots'][0]['approved_video_asset_id']}"
+        )
+        assert video_asset.status_code == 200
+        assert video_asset.json()["created_by_job_id"] == video_job["id"]
+        assert video_asset.json()["media_type"] == "video"
+
+
+def test_reject_first_frame_regenerates_image_and_video_then_approves():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "RejectFrame")
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        shot_id = waiting["shots"][0]["id"]
+        original_frame_id = _first_frame(client, shot_id)["selected_asset_id"]
+
+        rejected = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={
+                "decision": "reject",
+                "comment": "重画首帧",
+                "redo_from": "first_frame",
+            },
+        )
+        assert rejected.status_code == 200
+
+        retried = _progress(client, project_id)
+        assert retried["status"] == "awaiting_shot_review"
+        assert len(retried["shots"]) == 1
+        assert retried["shots"][0]["id"] == shot_id
+        new_frame_id = _first_frame(client, shot_id)["selected_asset_id"]
+        assert new_frame_id != original_frame_id
+        assert _idempotency_keys(retried, "image") == [
+            f"{run_id}:shot1:image:gen0",
+            f"{run_id}:shot1:image:gen1",
+        ]
+        assert _idempotency_keys(retried, "video") == [
+            f"{run_id}:shot1:video:gen0",
+            f"{run_id}:shot1:video:gen1",
+        ]
+        image_job = next(
+            job
+            for job in retried["generation_jobs"]
+            if job["idempotency_key"] == f"{run_id}:shot1:image:gen1"
+        )
+        image_asset = client.get(f"/api/v1/assets/{new_frame_id}")
+        assert image_asset.status_code == 200
+        assert image_asset.json()["created_by_job_id"] == image_job["id"]
+        assert image_asset.json()["media_type"] == "image"
+        assert _event_count(retried["events"], "image_job_submitted") == 2
+        assert _event_count(retried["events"], "video_job_submitted") == 2
+
+        approved = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": None},
+        )
+        assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        _assert_media_bundle(client, completed)
+        video_job = next(
+            job
+            for job in completed["generation_jobs"]
+            if job["idempotency_key"] == f"{run_id}:shot1:video:gen1"
+        )
+        video_asset = client.get(
+            f"/api/v1/assets/{completed['shots'][0]['approved_video_asset_id']}"
+        )
+        assert video_asset.json()["created_by_job_id"] == video_job["id"]
+        assert _first_frame(client, shot_id)["selected_asset_id"] == new_frame_id
+
+
+def test_restart_resumes_shot_review_with_new_app():
+    first_app = create_app()
+    with TestClient(first_app) as first_client:
+        project_id = _run_to_shot_review(first_client, "ShotRestart")
+        waiting = _progress(first_client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        shot_id = waiting["shots"][0]["id"]
+        first_frame_id = _first_frame(first_client, shot_id)["selected_asset_id"]
+        assert waiting["status"] == "awaiting_shot_review"
+
+    second_app = create_app()
+    with TestClient(second_app) as second_client:
+        still_waiting = _progress(second_client, project_id)
+        assert still_waiting["status"] == "awaiting_shot_review"
+        assert still_waiting["workflow_run"]["id"] == run_id
+        assert _idempotency_keys(still_waiting, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(still_waiting, "video") == [
+            f"{run_id}:shot1:video:gen0"
+        ]
+
+        review = second_client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": None},
+        )
+        assert review.status_code == 200
+
+        completed = _progress(second_client, project_id)
+        _assert_media_bundle(second_client, completed)
+        assert completed["workflow_run"]["id"] == run_id
+        assert _first_frame(second_client, shot_id)["selected_asset_id"] == (
+            first_frame_id
+        )
+        assert _idempotency_keys(completed, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(completed, "video") == [
+            f"{run_id}:shot1:video:gen0"
+        ]
+        assert _event_count(completed["events"], "image_job_submitted") == 1
+        assert _event_count(completed["events"], "video_job_submitted") == 1
+        assert _event_count(completed["events"], "image_job_reused") == 0
+        assert _event_count(completed["events"], "video_job_reused") == 0
+
+
+def test_image_and_video_submit_idempotency_keys_are_unique():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "IdempotentMedia")
+        progress = _progress(client, project_id)
+        run_id = progress["workflow_run"]["id"]
+        jobs = progress["generation_jobs"]
+        keys = [job["idempotency_key"] for job in jobs]
+        assert len(keys) == len(set(keys))
+        assert _idempotency_keys(progress, "image") == [
+            f"{run_id}:shot1:image:gen0"
+        ]
+        assert _idempotency_keys(progress, "video") == [
+            f"{run_id}:shot1:video:gen0"
+        ]
+        assert all(job["status"] == "succeeded" for job in jobs)
+        events = progress["events"]
+        assert _event_count(events, "shot_materialized") == 1
+        assert _event_count(events, "image_job_submitted") == 1
+        assert _event_count(events, "video_job_submitted") == 1
+        assert _event_count(events, "image_job_reused") == 0
+        assert _event_count(events, "video_job_reused") == 0
+
+        image_job_id = next(
+            job["id"] for job in jobs if job["job_type"] == "image"
+        )
+        video_job_id = next(
+            job["id"] for job in jobs if job["job_type"] == "video"
+        )
+        image_job = client.get(f"/api/v1/generation-jobs/{image_job_id}")
+        video_job = client.get(f"/api/v1/generation-jobs/{video_job_id}")
+        assert image_job.status_code == 200
+        assert video_job.status_code == 200
+        assert image_job.json()["idempotency_key"] == (
+            f"{run_id}:shot1:image:gen0"
+        )
+        assert video_job.json()["idempotency_key"] == (
+            f"{run_id}:shot1:video:gen0"
+        )
+
+
+@pytest.mark.media
+def test_real_media_reaches_shot_approved():
+    if os.environ.get("MEDIA_MODE", "mock") != "real":
+        pytest.skip(
+            "默认跳过真媒体。设置 MEDIA_MODE=real 且配置 IMAGE_* / VIDEO_* 后再运行。"
+        )
+    missing = [
+        name
+        for name in (
+            "IMAGE_API_KEY",
+            "IMAGE_API_BASE_URL",
+            "VIDEO_API_KEY",
+            "VIDEO_API_BASE_URL",
+        )
+        if not os.environ.get(name)
+    ]
+    if missing:
+        pytest.skip("真媒体缺少配置：" + ", ".join(missing))
+
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "RealMedia")
+        approved = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": None},
+        )
+        assert approved.status_code == 200
+        _assert_media_bundle(client, _progress(client, project_id))

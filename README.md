@@ -1,13 +1,17 @@
-# AI Video — 内容创作切片 B
+# AI Video — 单镜媒体切片 C
 
-本切片实现内容创作闭环：
+本切片在内容链之后继续第 1 镜的媒体闭环：
+
 `creative_brief → research → story_outline → script → dialogue → storyboard`
-→ 内容总审。审核通过后的终态为 `content_approved`，不会创建
-`GenerationJob`，也不执行生图、生视频或 FFmpeg 合成。
+→ 内容总审 → 首帧图 → 视频提示词 → 视频 → 镜头审。
 
-驳回审核时必须通过 `redo_from` 指定从
-`brief`、`research`、`story`、`script`、`dialogue` 或 `storyboard`
-中的哪一步开始重做。
+项目与当前 Run 的成功终态是 `shot_approved`。`content_approved` 只是内容通过时写入的事件（里程碑），内容批准后会继续进入媒体，不会停在这个状态。等待内容审是 `awaiting_review`，等待镜头审是 `awaiting_shot_review`。
+
+## 审核分流
+
+- 内容审：`POST /api/v1/projects/{id}/reviews`，只在 `awaiting_review` 时恢复。驳回必须带 `redo_from`：`brief`、`research`、`story`、`script`、`dialogue` 或 `storyboard`。
+- 镜头审：`POST /api/v1/projects/{id}/shot-reviews`，只在 `awaiting_shot_review` 时恢复。驳回必须带 `redo_from`：`first_frame`（重跑图和视频）或 `video`（只重跑视频，保留首帧）。
+- 打错关口返回 409。例如镜头审阶段再调 `/reviews`，响应会要求改用 `shot-reviews`。
 
 ## 本地运行
 
@@ -66,3 +70,9 @@ docker compose -f infra/docker/docker-compose.yml down
 - `CONTENT_LLM_BASE_URL`：兼容接口地址，默认
   `https://api.openai.com/v1`。
 - `CONTENT_LLM_MODEL`：模型名称，默认 `gpt-4o-mini`。
+
+## 媒体配置
+
+- `MEDIA_MODE=mock`：默认模式。图和视频写成 `STORAGE_ROOT` 下的占位文件，Job 直接成功，不需要密钥。
+- `MEDIA_MODE=real`：走可配置的 HTTP 适配器。图用 `IMAGE_API_KEY`、`IMAGE_API_BASE_URL`、`IMAGE_API_MODEL`；视频用 `VIDEO_API_KEY`、`VIDEO_API_BASE_URL`、`VIDEO_API_MODEL`。缺 Key 或地址会明确失败。
+- 集成测试默认走 mock。带 `@pytest.mark.media` 的真媒体用例在 `MEDIA_MODE` 不是 `real` 时跳过。需要时再执行 `pytest tests -q -m media`。

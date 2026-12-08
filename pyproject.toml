@@ -30,3 +30,6 @@ packages = ["src/ai_video"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = [
+  "media: 真媒体 Provider。默认跳过，需 MEDIA_MODE=real 且配置 IMAGE_* / VIDEO_*。",
+]
