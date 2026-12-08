@@ -13,27 +13,51 @@ from ai_video.agents.mock_runtime import (
     build_creative_brief,
 )
 from ai_video.agents.runtime import run_content_step
+from ai_video.config import get_settings
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
     GenerationJobStatus,
+    MediaType,
+    ReferenceSlotStatus,
+    ShotStatus,
     WorkflowRunStatus,
 )
-from ai_video.domain.models import Artifact, GenerationJob, Project, WorkflowRun
+from ai_video.domain.models import (
+    Artifact,
+    Asset,
+    GenerationJob,
+    Project,
+    ReferenceSlot,
+    Shot,
+    WorkflowRun,
+)
 from ai_video.domain.services import (
     append_event,
     approve_content_artifacts,
+    bind_slot_asset,
     create_artifact,
+    create_asset,
+    create_shot,
     get_artifact,
     get_artifact_by_task_id,
+    get_asset,
+    get_or_create_first_frame_slot,
+    get_or_create_generation_job,
     get_or_create_mock_media_job,
+    get_shot,
     mark_content_chain_pending_review,
     mark_job_succeeded,
+    mark_run_failed,
+    mark_shot_status,
+    media_job_idempotency_key,
     set_run_stage,
     supersede_pending_content,
     supersede_artifacts_from_role,
     task_id_for,
 )
+from ai_video.media.prompts import build_video_prompt as render_video_prompt
+from ai_video.media.runtime import get_media_provider
 from ai_video.workflow.state import GraphState
 
 
@@ -45,7 +69,14 @@ ReviewCommand = Command[
         "script",
         "dialogue",
         "storyboard",
-        "mark_content_approved",
+        "materialize_shot_1",
+    ]
+]
+ShotReviewCommand = Command[
+    Literal[
+        "submit_image_job",
+        "build_video_prompt",
+        "mark_shot_approved",
     ]
 ]
 
@@ -455,7 +486,7 @@ class _SliceAWorkflowNodes:
 
 
 class WorkflowNodes(_SliceAWorkflowNodes):
-    """内容切片工作流节点。"""
+    """内容链通过后继续单镜媒体，直到 shot_approved。"""
 
     @staticmethod
     def _project_context(project: Project) -> dict[str, object]:
@@ -626,7 +657,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 set_run_stage(
                     session,
                     run,
-                    "mark_content_approved",
+                    "materialize_shot_1",
                     WorkflowRunStatus.RUNNING,
                 )
                 append_event(
@@ -634,6 +665,18 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                     project_id=project_id,
                     workflow_run_id=run_id,
                     event_type="content_review_approved",
+                    payload_json={
+                        "storyboard_artifact_id": state[
+                            "storyboard_artifact_id"
+                        ],
+                        "comment": decision.get("comment"),
+                    },
+                )
+                append_event(
+                    session,
+                    project_id=project_id,
+                    workflow_run_id=run_id,
+                    event_type="content_approved",
                     payload_json={
                         "storyboard_artifact_id": state[
                             "storyboard_artifact_id"
@@ -677,7 +720,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 )
 
         if decision_type == "approve":
-            return Command(goto="mark_content_approved")
+            return Command(goto="materialize_shot_1")
 
         redo_from = decision["redo_from"]
         generations = dict(state.get("content_generations", {}))
@@ -714,6 +757,713 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                     "storyboard_artifact_id": state.get(
                         "storyboard_artifact_id"
                     )
+                },
+            )
+        return {}
+
+    def _media_provider(self):
+        """同一图实例复用 Provider，避免 mock/real 的进程内任务状态在 submit 与 poll 之间丢失。"""
+        cached = getattr(self, "_cached_media_provider", None)
+        if cached is None:
+            cached = get_media_provider()
+            self._cached_media_provider = cached
+        return cached
+
+    @staticmethod
+    def _media_generation(state: GraphState, kind: str) -> int:
+        generations = state.get("media_generations") or {}
+        return int(generations.get(kind, 0))
+
+    def _job_output_path(
+        self,
+        project_id: uuid.UUID,
+        job_id: uuid.UUID,
+        kind: Literal["image", "video"],
+    ) -> Path:
+        suffix = ".png" if kind == "image" else ".mp4"
+        return self.storage_root / str(project_id) / "shots" / f"{job_id}{suffix}"
+
+    def _first_storyboard_shot(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+    ) -> dict:
+        raw_id = state.get("storyboard_artifact_id")
+        if not raw_id:
+            raise ValueError("缺少 storyboard_artifact_id")
+        artifact = get_artifact(session, uuid.UUID(raw_id))
+        if (
+            artifact is None
+            or artifact.project_id != project_id
+            or artifact.artifact_type != ArtifactType.STORYBOARD
+        ):
+            raise ValueError(f"分镜不存在或不属于项目：{raw_id}")
+        shots = artifact.content_json.get("shots") or []
+        if not shots:
+            raise ValueError("分镜没有镜头")
+        first = shots[0]
+        if int(first.get("shot_number", 1)) != 1:
+            raise ValueError("本切片只物化分镜中的第一镜，且 shot_number 必须为 1")
+        return first
+
+    def _find_shot_1(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+    ) -> Shot | None:
+        raw_id = state.get("shot_id")
+        if raw_id:
+            shot = get_shot(session, uuid.UUID(raw_id))
+            if (
+                shot is not None
+                and shot.project_id == project_id
+                and shot.shot_number == 1
+            ):
+                return shot
+        session.flush()
+        return session.scalar(
+            select(Shot)
+            .where(Shot.project_id == project_id, Shot.shot_number == 1)
+            .order_by(Shot.created_at, Shot.id)
+            .limit(1)
+        )
+
+    def _require_shot(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+    ) -> Shot:
+        raw_id = state.get("shot_id")
+        if not raw_id:
+            raise ValueError("缺少 shot_id")
+        shot = get_shot(session, uuid.UUID(raw_id))
+        if shot is None or shot.project_id != project_id:
+            raise ValueError(f"镜头不存在或不属于项目：{raw_id}")
+        return shot
+
+    def _require_asset(
+        self,
+        session: Session,
+        raw_id: str | None,
+        project_id: uuid.UUID,
+        media_type: MediaType,
+    ) -> Asset:
+        if not raw_id:
+            raise ValueError(f"缺少 {media_type.value} 素材")
+        asset = get_asset(session, uuid.UUID(raw_id))
+        if (
+            asset is None
+            or asset.project_id != project_id
+            or asset.media_type != media_type
+        ):
+            raise ValueError(f"素材不存在、不属于项目或类型不是 {media_type.value}")
+        return asset
+
+    def _asset_for_job(
+        self,
+        session: Session,
+        project_id: uuid.UUID,
+        job_id: uuid.UUID,
+    ) -> Asset | None:
+        session.flush()
+        return session.scalar(
+            select(Asset)
+            .where(
+                Asset.project_id == project_id,
+                Asset.created_by_job_id == job_id,
+            )
+            .order_by(Asset.created_at, Asset.id)
+            .limit(1)
+        )
+
+    @staticmethod
+    def _image_prompt(storyboard_shot: dict, revision_note: str | None) -> str:
+        visual = str(storyboard_shot.get("visual_description") or "").strip()
+        if not visual:
+            raise ValueError("分镜缺少画面描述，无法提交生图")
+        if revision_note:
+            return f"{visual}\n修改意见：{revision_note}"
+        return visual
+
+    def _require_job(
+        self,
+        job: GenerationJob | None,
+        *,
+        project_id: uuid.UUID,
+        run_id: uuid.UUID,
+        job_type: str,
+    ) -> GenerationJob:
+        if (
+            job is None
+            or job.project_id != project_id
+            or job.workflow_run_id != run_id
+        ):
+            raise ValueError("媒体任务不存在或不属于当前运行")
+        if job.job_type != job_type:
+            raise ValueError(f"媒体任务类型应为 {job_type}，实际 {job.job_type}")
+        return job
+
+    def materialize_shot_1(self, state: GraphState) -> dict[str, str]:
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            set_run_stage(
+                session,
+                run,
+                "materialize_shot_1",
+                WorkflowRunStatus.RUNNING,
+            )
+            existing = self._find_shot_1(session, state, project_id)
+            if existing is not None:
+                return {"shot_id": str(existing.id)}
+
+            storyboard_shot = self._first_storyboard_shot(
+                session, state, project_id
+            )
+            duration = storyboard_shot.get("duration_seconds")
+            shot = create_shot(
+                session,
+                project_id=project_id,
+                shot_number=1,
+                duration_seconds=None if duration is None else float(duration),
+                visual_description=storyboard_shot.get("visual_description"),
+                dialogue_ref=storyboard_shot.get("dialogue_ref"),
+                status=ShotStatus.GENERATING,
+            )
+            session.flush()
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="shot_materialized",
+                payload_json={"shot_id": str(shot.id)},
+            )
+            return {"shot_id": str(shot.id)}
+
+    def ensure_first_frame_slot(self, state: GraphState) -> dict[str, str]:
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            set_run_stage(
+                session,
+                run,
+                "ensure_first_frame_slot",
+                WorkflowRunStatus.RUNNING,
+            )
+            shot = self._require_shot(session, state, project_id)
+            if shot.status == ShotStatus.PENDING:
+                mark_shot_status(session, shot, ShotStatus.GENERATING)
+            slot, _created = get_or_create_first_frame_slot(
+                session,
+                project_id=project_id,
+                shot_id=shot.id,
+            )
+            if slot.status == ReferenceSlotStatus.MISSING:
+                slot.status = ReferenceSlotStatus.GENERATING
+            return {"first_frame_slot_id": str(slot.id)}
+
+    def _submit_media_job(
+        self,
+        state: GraphState,
+        *,
+        kind: Literal["image", "video"],
+        generation_key: str,
+        prompt: str,
+        first_frame_uri: str | None = None,
+    ) -> dict[str, str]:
+        project_id, run_id = self._ids(state)
+        generation = self._media_generation(state, generation_key)
+        idempotency_key = media_job_idempotency_key(run_id, kind, generation)
+        stage = "submit_image_job" if kind == "image" else "submit_video_job"
+        state_key = "image_job_id" if kind == "image" else "video_job_id"
+
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            if run.status != WorkflowRunStatus.SHOT_APPROVED:
+                set_run_stage(session, run, stage, WorkflowRunStatus.RUNNING)
+            job, created = get_or_create_generation_job(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                job_type=kind,
+                idempotency_key=idempotency_key,
+                provider=get_settings().media_mode,
+            )
+            if not job.request_summary:
+                job.request_summary = prompt
+            shot = self._require_shot(session, state, project_id)
+            if (
+                job.status != GenerationJobStatus.SUCCEEDED
+                and shot.status != ShotStatus.APPROVED
+            ):
+                mark_shot_status(session, shot, ShotStatus.GENERATING)
+            if kind == "image" and job.status != GenerationJobStatus.SUCCEEDED:
+                slot_id = state.get("first_frame_slot_id")
+                if not slot_id:
+                    raise ValueError("缺少 first_frame_slot_id")
+                slot = session.get(ReferenceSlot, uuid.UUID(slot_id))
+                if (
+                    slot is None
+                    or slot.project_id != project_id
+                    or slot.shot_id != shot.id
+                ):
+                    raise ValueError("首帧槽不存在或不属于当前镜头")
+                slot.status = ReferenceSlotStatus.GENERATING
+            job_id = job.id
+            provider_task_id = job.provider_task_id
+            job_status = job.status
+            submit_prompt = job.request_summary or prompt
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type=(
+                    f"{kind}_job_submitted" if created else f"{kind}_job_reused"
+                ),
+                payload_json={
+                    "job_id": str(job_id),
+                    "generation": generation,
+                },
+            )
+
+        if job_status == GenerationJobStatus.FAILED:
+            raise RuntimeError(f"{kind} 任务已失败：{job_id}")
+        if job_status != GenerationJobStatus.SUCCEEDED and not provider_task_id:
+            output_path = self._job_output_path(project_id, job_id, kind)
+            provider = self._media_provider()
+            if kind == "image":
+                task_id = provider.submit_image(
+                    prompt=submit_prompt,
+                    output_path=output_path,
+                )
+            else:
+                if not first_frame_uri:
+                    raise ValueError("提交视频缺少首帧地址")
+                task_id = provider.submit_video(
+                    prompt=submit_prompt,
+                    first_frame_uri=first_frame_uri,
+                    output_path=output_path,
+                )
+            with self.session_factory() as session, session.begin():
+                stored = session.get(GenerationJob, job_id)
+                if stored is None:
+                    raise ValueError(f"媒体任务不存在：{job_id}")
+                if stored.provider_task_id is None:
+                    stored.provider_task_id = task_id
+        return {state_key: str(job_id)}
+
+    def submit_image_job(self, state: GraphState) -> dict[str, str]:
+        project_id, _run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            storyboard_shot = self._first_storyboard_shot(
+                session, state, project_id
+            )
+            prompt = self._image_prompt(
+                storyboard_shot,
+                state.get("shot_revision_note"),
+            )
+        return self._submit_media_job(
+            state,
+            kind="image",
+            generation_key="first_frame",
+            prompt=prompt,
+        )
+
+    def submit_video_job(self, state: GraphState) -> dict[str, str]:
+        project_id, _run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            raw_id = state.get("video_prompt_artifact_id")
+            if not raw_id:
+                raise ValueError("缺少 video_prompt_artifact_id")
+            artifact = get_artifact(session, uuid.UUID(raw_id))
+            if (
+                artifact is None
+                or artifact.project_id != project_id
+                or artifact.artifact_type != ArtifactType.VIDEO_PROMPT
+            ):
+                raise ValueError(f"视频提示词不存在或不属于项目：{raw_id}")
+            prompt = str(artifact.content_json.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("视频提示词为空")
+            asset = self._require_asset(
+                session,
+                state.get("first_frame_asset_id"),
+                project_id,
+                MediaType.IMAGE,
+            )
+            first_frame_uri = asset.storage_uri
+        return self._submit_media_job(
+            state,
+            kind="video",
+            generation_key="video",
+            prompt=prompt,
+            first_frame_uri=first_frame_uri,
+        )
+
+    def _await_media_job(
+        self,
+        state: GraphState,
+        *,
+        kind: Literal["image", "video"],
+    ) -> dict[str, str]:
+        project_id, run_id = self._ids(state)
+        state_key = "image_job_id" if kind == "image" else "video_job_id"
+        asset_key = (
+            "first_frame_asset_id" if kind == "image" else "video_asset_id"
+        )
+        raw_job_id = state.get(state_key)
+        if not raw_job_id:
+            raise ValueError(f"缺少 {state_key}")
+        job_id = uuid.UUID(raw_job_id)
+        stage = "await_image_job" if kind == "image" else "await_video_job"
+        media_type = MediaType.IMAGE if kind == "image" else MediaType.VIDEO
+        mime_type = "image/png" if kind == "image" else "video/mp4"
+
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            job = self._require_job(
+                session.get(GenerationJob, job_id),
+                project_id=project_id,
+                run_id=run_id,
+                job_type=kind,
+            )
+            if job.status == GenerationJobStatus.SUCCEEDED:
+                asset = self._ensure_asset_for_succeeded_job(
+                    session,
+                    state,
+                    project_id,
+                    job,
+                    media_type=media_type,
+                    mime_type=mime_type,
+                )
+                if kind == "video":
+                    self._mark_ready_for_shot_review(
+                        session, state, project_id, run
+                    )
+                return {asset_key: str(asset.id)}
+            if job.status == GenerationJobStatus.FAILED:
+                raise RuntimeError(f"{kind} 任务已失败：{job_id}")
+            provider_task_id = job.provider_task_id
+
+        if not provider_task_id:
+            raise ValueError(f"{kind} 任务尚未提交：{job_id}")
+
+        poll_status = self._media_provider().poll(provider_task_id=provider_task_id)
+        if poll_status == "failed":
+            with self.session_factory() as session, session.begin():
+                _, run = self._load_context(session, project_id, run_id)
+                job = self._require_job(
+                    session.get(GenerationJob, job_id),
+                    project_id=project_id,
+                    run_id=run_id,
+                    job_type=kind,
+                )
+                job.status = GenerationJobStatus.FAILED
+                job.error_message = "媒体服务返回失败"
+                mark_run_failed(
+                    session,
+                    run,
+                    RuntimeError("媒体服务返回失败"),
+                    operation=stage,
+                )
+            raise RuntimeError(f"{kind} 生成失败：{job_id}")
+        if poll_status != "succeeded":
+            raise RuntimeError(f"{kind} 任务未完成：{poll_status}")
+
+        result_uri = str(self._job_output_path(project_id, job_id, kind))
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            job = self._require_job(
+                session.get(GenerationJob, job_id),
+                project_id=project_id,
+                run_id=run_id,
+                job_type=kind,
+            )
+            if job.status != GenerationJobStatus.SUCCEEDED:
+                if kind == "image" and run.status == WorkflowRunStatus.RUNNING:
+                    set_run_stage(
+                        session,
+                        run,
+                        stage,
+                        WorkflowRunStatus.RUNNING,
+                    )
+                mark_job_succeeded(session, job, result_uri)
+            asset = self._ensure_asset_for_succeeded_job(
+                session,
+                state,
+                project_id,
+                job,
+                media_type=media_type,
+                mime_type=mime_type,
+            )
+            if kind == "video":
+                self._mark_ready_for_shot_review(
+                    session, state, project_id, run
+                )
+            return {asset_key: str(asset.id)}
+
+    def _ensure_asset_for_succeeded_job(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+        job: GenerationJob,
+        *,
+        media_type: MediaType,
+        mime_type: str,
+    ) -> Asset:
+        asset = self._asset_for_job(session, project_id, job.id)
+        if asset is not None:
+            return asset
+        if not job.result_uri:
+            raise ValueError(f"已成功的媒体任务缺少结果地址：{job.id}")
+        duration = None
+        if media_type == MediaType.VIDEO:
+            shot = self._require_shot(session, state, project_id)
+            duration = shot.duration_seconds
+        asset = create_asset(
+            session,
+            project_id=project_id,
+            media_type=media_type,
+            storage_uri=job.result_uri,
+            mime_type=mime_type,
+            duration_seconds=duration,
+            created_by_job_id=job.id,
+        )
+        session.flush()
+        return asset
+
+    def _mark_ready_for_shot_review(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+        run: WorkflowRun,
+    ) -> None:
+        if run.status == WorkflowRunStatus.SHOT_APPROVED:
+            return
+        shot = self._require_shot(session, state, project_id)
+        if shot.status != ShotStatus.APPROVED:
+            mark_shot_status(session, shot, ShotStatus.AWAITING_REVIEW)
+        set_run_stage(
+            session,
+            run,
+            "await_shot_review",
+            WorkflowRunStatus.AWAITING_SHOT_REVIEW,
+        )
+
+    def await_image_job(self, state: GraphState) -> dict[str, str]:
+        return self._await_media_job(state, kind="image")
+
+    def bind_first_frame_asset(self, state: GraphState) -> dict:
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            if run.status == WorkflowRunStatus.RUNNING:
+                set_run_stage(
+                    session,
+                    run,
+                    "bind_first_frame_asset",
+                    WorkflowRunStatus.RUNNING,
+                )
+            slot_raw = state.get("first_frame_slot_id")
+            if not slot_raw:
+                raise ValueError("缺少 first_frame_slot_id")
+            slot = session.get(ReferenceSlot, uuid.UUID(slot_raw))
+            shot = self._require_shot(session, state, project_id)
+            asset = self._require_asset(
+                session,
+                state.get("first_frame_asset_id"),
+                project_id,
+                MediaType.IMAGE,
+            )
+            if (
+                slot is None
+                or slot.project_id != project_id
+                or slot.shot_id != shot.id
+            ):
+                raise ValueError("首帧槽不存在或不属于当前镜头")
+            bind_slot_asset(session, slot, asset.id)
+        return {}
+
+    def build_video_prompt(self, state: GraphState) -> dict[str, str]:
+        project_id, run_id = self._ids(state)
+        generation = self._media_generation(state, "video")
+        task_id = task_id_for("video_prompt", run_id, generation)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            if run.status != WorkflowRunStatus.SHOT_APPROVED:
+                set_run_stage(
+                    session,
+                    run,
+                    "build_video_prompt",
+                    WorkflowRunStatus.RUNNING,
+                )
+            existing = get_artifact_by_task_id(session, project_id, task_id)
+            if existing is not None:
+                if existing.artifact_type != ArtifactType.VIDEO_PROMPT:
+                    raise ValueError(f"幂等任务 {task_id} 对应了错误的 Artifact 类型")
+                return {"video_prompt_artifact_id": str(existing.id)}
+
+            shot = self._require_shot(session, state, project_id)
+            asset = self._require_asset(
+                session,
+                state.get("first_frame_asset_id"),
+                project_id,
+                MediaType.IMAGE,
+            )
+            storyboard_shot = self._first_storyboard_shot(
+                session, state, project_id
+            )
+            content = render_video_prompt(
+                shot={
+                    "shot_number": shot.shot_number,
+                    "duration_seconds": shot.duration_seconds,
+                    "visual_description": shot.visual_description,
+                    "dialogue_ref": shot.dialogue_ref,
+                },
+                first_frame_uri=asset.storage_uri,
+                storyboard_shot=storyboard_shot,
+                revision_note=state.get("shot_revision_note"),
+            )
+            artifact = create_artifact(
+                session,
+                project_id=project_id,
+                artifact_type=ArtifactType.VIDEO_PROMPT,
+                title="视频提示词",
+                content_json=content,
+                schema_version=str(content["schema_version"]),
+                status=ArtifactStatus.DRAFT,
+                created_by_task_id=task_id,
+            )
+            session.flush()
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="video_prompt_created",
+                payload_json={
+                    "artifact_id": str(artifact.id),
+                    "generation": generation,
+                },
+            )
+            return {"video_prompt_artifact_id": str(artifact.id)}
+
+    def await_video_job(self, state: GraphState) -> dict[str, str]:
+        return self._await_media_job(state, kind="video")
+
+    def await_shot_review(self, state: GraphState) -> ShotReviewCommand:
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            self._mark_ready_for_shot_review(session, state, project_id, run)
+
+        decision = interrupt(
+            {
+                "kind": "shot_review",
+                "shot_id": state["shot_id"],
+                "video_asset_id": state.get("video_asset_id"),
+            }
+        )
+        if not isinstance(decision, dict):
+            raise ValueError("镜头审核恢复载荷必须是对象")
+        decision_type = decision.get("decision")
+        if decision_type not in {"approve", "reject"}:
+            raise ValueError("镜头审核 decision 必须是 approve 或 reject")
+        redo_from = decision.get("redo_from")
+        if decision_type == "reject" and redo_from not in {"first_frame", "video"}:
+            raise ValueError("reject 时 redo_from 必须是 first_frame 或 video")
+
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            if decision_type == "approve":
+                set_run_stage(
+                    session,
+                    run,
+                    "mark_shot_approved",
+                    WorkflowRunStatus.RUNNING,
+                )
+            else:
+                shot = self._require_shot(session, state, project_id)
+                if shot.status != ShotStatus.APPROVED:
+                    mark_shot_status(session, shot, ShotStatus.REJECTED)
+                stage = (
+                    "submit_image_job"
+                    if redo_from == "first_frame"
+                    else "build_video_prompt"
+                )
+                set_run_stage(session, run, stage, WorkflowRunStatus.RUNNING)
+                append_event(
+                    session,
+                    project_id=project_id,
+                    workflow_run_id=run_id,
+                    event_type="shot_rejected",
+                    payload_json={
+                        "redo_from": redo_from,
+                        "comment": decision.get("comment"),
+                    },
+                )
+
+        if decision_type == "approve":
+            return Command(goto="mark_shot_approved")
+
+        generations = dict(state.get("media_generations") or {})
+        comment = decision.get("comment")
+        if redo_from == "first_frame":
+            generations["first_frame"] = generations.get("first_frame", 0) + 1
+            generations["video"] = generations.get("video", 0) + 1
+            return Command(
+                goto="submit_image_job",
+                update={
+                    "media_generations": generations,
+                    "shot_revision_note": comment,
+                },
+            )
+        generations["video"] = generations.get("video", 0) + 1
+        return Command(
+            goto="build_video_prompt",
+            update={
+                "media_generations": generations,
+                "shot_revision_note": comment,
+            },
+        )
+
+    def mark_shot_approved(self, state: GraphState) -> dict:
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            if run.status == WorkflowRunStatus.SHOT_APPROVED:
+                return {}
+            asset = self._require_asset(
+                session,
+                state.get("video_asset_id"),
+                project_id,
+                MediaType.VIDEO,
+            )
+            shot = self._require_shot(session, state, project_id)
+            mark_shot_status(
+                session,
+                shot,
+                ShotStatus.APPROVED,
+                approved_video_asset_id=asset.id,
+            )
+            set_run_stage(
+                session,
+                run,
+                "shot_approved",
+                WorkflowRunStatus.SHOT_APPROVED,
+            )
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="shot_approved",
+                payload_json={
+                    "shot_id": str(shot.id),
+                    "video_asset_id": str(asset.id),
                 },
             )
         return {}
