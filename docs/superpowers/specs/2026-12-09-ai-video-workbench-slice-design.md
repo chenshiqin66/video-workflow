@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 G：最小前端工作台设计规格
 
 > **日期：** 2026-12-09  
-> **状态：** 设计已确认，待写入后审阅  
+> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-09-ai-video-workbench-slice.md`  
 > **前置：** 切片 A–F（内容链 + 多镜视觉 + 按镜声音 + 成片；成功终态 `composed`）  
 > **依据：** 需求说明书第 9 章工作台（本切片只做单项目向导，不拆多工作台）；F 规格「其后：前端工作台、导出下载」  
 > **Superpowers：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
