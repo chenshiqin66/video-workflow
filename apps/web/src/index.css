@@ -1,0 +1,131 @@
+:root {
+  color: #1c1917;
+  background: #f5f0e8;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+a {
+  color: #1d4ed8;
+}
+
+.page {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.field.inline {
+  min-width: 160px;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  padding: 8px 10px;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.banner {
+  padding: 10px 12px;
+  border-radius: 6px;
+}
+
+.banner-error {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.banner-info {
+  background: #e0e7ff;
+  color: #1e3a8a;
+}
+
+.topbar,
+.footer,
+.card,
+.panel {
+  background: #fff;
+  border: 1px solid #e7e0d4;
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.topbar h1,
+.panel h2,
+.card h3 {
+  margin: 0 0 8px;
+}
+
+.meta,
+.muted,
+.footer {
+  color: #57534e;
+}
+
+.wizard .panel {
+  min-height: 240px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.shot-row video {
+  width: 100%;
+  max-width: 640px;
+  background: #111;
+}
+
+pre {
+  overflow: auto;
+  background: #f8fafc;
+  padding: 12px;
+  border-radius: 6px;
+}
+
+.footer {
+  margin-top: 12px;
+}
