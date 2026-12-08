@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 B：内容创作闭环设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-content-slice.md`  
+> **状态：** 已实现，待合并；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-content-slice.md`
 > **前置：** 切片 A（骨架验证）已合并至 `master`  
 > **依据：** `AI视频生成系统_需求分析与系统设计说明书.md`、切片 A spec  
 > **Superpowers 阶段：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
@@ -170,12 +170,12 @@ run_content_step(
 
 ### 6.2 DoD
 
-- [ ] 内容主图跑通至 `content_approved`
-- [ ] 默认 mock 测试全绿；模式可配置切换
-- [ ] reject + `redo_from` 可用
-- [ ] 主路径无媒体 Job
-- [ ] README / `.env.example` 已更新
-- [ ] 本 spec 审阅通过并产出 implementation plan
+- [x] 内容主图跑通至 `content_approved`
+- [x] 默认 mock 测试全绿；模式可配置切换
+- [x] reject + `redo_from` 可用
+- [x] 主路径无媒体 Job
+- [x] README / `.env.example` 已更新
+- [x] 本 spec 审阅通过并产出 implementation plan
 
 ## 7. 与说明书及切片 A 的关系
 

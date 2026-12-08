@@ -1,28 +1,23 @@
-# 任务 7 实施报告
+# 任务 7 Slice B DoD 验收报告
 
-## 完成内容
+## 结论
 
-- 扩展 API 集成测试，覆盖正常审核完成、驳回后再次批准、应用重启后恢复、重复运行返回 409。
-- 正常路径和恢复路径均断言批准后只存在一条 `generation_jobs` 记录。
-- 保留工作流级媒体任务幂等测试，验证重复提交复用同一任务。
-- 更新 README，补充 PostgreSQL、环境配置、依赖安装、开发服务器和完整测试命令。
+切片 B 已完成实现验收，设计规格状态已更新为“已实现，待合并”。
 
-## 验证结果
+## DoD 复核
 
-- `.\.venv\Scripts\python.exe -m pytest tests\ -v`
-- 结果：`19 passed`
-- IDE 诊断：无新增 lint 错误。
-- `git diff --check`：通过（仅提示 Windows 下 README 的 LF/CRLF 自动转换）。
+- 内容主图包含六个内容节点、总审节点与 `content_approved` 终态。
+- 正常批准、指定 `redo_from` 驳回重做、进程重启恢复、活动运行 409、失败后重开及内容节点幂等均有测试覆盖。
+- 主图未注册旧媒体节点，集成测试同时断言内容链不创建 `GenerationJob`。
+- Research Artifact 由内容 Provider 生成；源码未接入真实搜索服务。
+- 默认 mock 与可配置 OpenAI 兼容 real Provider 均已实现，README 与 `.env.example` 已更新。
 
-## 环境说明
+## 验证记录
 
-本机没有可用的 Docker CLI，但已运行的 PostgreSQL 可正常连接；集成测试和完整测试套件均使用该数据库通过。
+- 使用 `.venv` 执行 `python -m pytest`：`53 passed in 6.37s`。
+- 首次测试被数据库中一组重复 `created_by_task_id` 阻塞；仅删除重复组中的一条多余 Artifact 后通过，未重置容器、未删除任何卷。
+- `git diff --check`：通过。
 
-## Events API 契约补充
+## 范围说明
 
-- 在正常运行并完成审核的集成路径中请求 `GET /api/v1/projects/{id}/events`。
-- 断言响应为可读取的非空列表，且每条事件稳定包含 `id`、`project_id`、`workflow_run_id`、`event_type`、`payload_json`、`created_at`。
-- 断言事件关联当前项目和工作流运行，并覆盖 `run_started`、`content_approved`、`completed` 关键进度。
-- 聚焦测试：`tests/test_api_integration.py`，结果 `5 passed`。
-- 完整测试：`19 passed`。
-- IDE 诊断：无 lint 错误。
+源码仍保留切片 A 的媒体兼容方法和查询 API，但它们未注册到切片 B 主图，不属于内容主路径。
