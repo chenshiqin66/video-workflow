@@ -16,6 +16,7 @@ from ai_video.domain.services import (
     ACTIVE_RUN_STATUSES,
     TERMINAL_RUN_STATUSES,
     ActiveRunExistsError,
+    PartialFailedBlocksNewRunError,
     bind_slot_asset,
     build_progress,
     create_asset,
@@ -136,6 +137,8 @@ def test_shots_approved_and_partial_failed_finish_run(session):
     assert run.finished_at is not None
     assert project.status == ProjectStatus.PARTIAL_FAILED
     assert get_active_run(session, project.id) is None
+    with pytest.raises(PartialFailedBlocksNewRunError):
+        start_run(session, project.id)
 
 
 def test_duplicate_shot_number_is_rejected(session):

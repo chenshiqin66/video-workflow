@@ -184,7 +184,10 @@ MAX_SHOTS_PER_PROJECT=8
 |---|---|
 | 单镜 Job 失败（有限重试后） | 镜=`failed`；他镜继续；不因此整 Run=`failed` |
 | 汇合时有 failed、无进行中/待审 | Run/Project=`partial_failed` |
+| 项目仍为 `partial_failed` 时 `POST /runs` | **409**。失败镜头的媒体与 checkpoint 都在原运行上，不能新开运行；须先 `POST /shots/{id}/retry` |
 | `retry` 非 failed 镜 | 409 |
+| `retry` 时最新运行不是该镜媒体所属的 `partial_failed` 运行 | **409**（存在更新的无关运行） |
+| `retry` 已把镜头改为 pending、运行改为 running 后 `graph.invoke` 失败 | 镜头收回 `failed`，运行收回 `partial_failed`，再返回 **500**，以便再次 retry |
 | 镜头审缺 `shot_id` / 非法 `redo_from` | 422 |
 | 镜不存在、非待审、重复审 | 409 |
 | 超 `MAX_SHOTS` | 截断 + `shots_truncated`，不报错中断 |

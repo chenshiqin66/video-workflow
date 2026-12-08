@@ -1,5 +1,6 @@
 import os
 import uuid
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -8,9 +9,14 @@ from sqlalchemy import func, select
 
 from ai_video.api.main import create_app
 from ai_video.db import SessionLocal
-from ai_video.domain.enums import WorkflowRunStatus
-from ai_video.domain.models import GenerationJob, ReviewDecision, WorkflowRun
-from ai_video.domain.services import set_run_stage
+from ai_video.domain.enums import ProjectStatus, ShotStatus, WorkflowRunStatus
+from ai_video.domain.models import GenerationJob, Project, ReviewDecision, Shot, WorkflowRun
+from ai_video.domain.services import (
+    create_shot,
+    get_or_create_generation_job,
+    media_job_idempotency_key,
+    set_run_stage,
+)
 from ai_video.media.providers.mock import MockMediaProvider
 
 
@@ -1043,6 +1049,149 @@ def test_shot_review_resumes_by_shot_id_and_progress_shows_shots_approved():
         assert completed["workflow_run"]["status"] == "shots_approved"
         assert {item["status"] for item in completed["shots"]} == {"approved"}
         assert _event_count(completed["events"], "shots_approved") == 1
+
+
+def _seed_partial_failed_shot(client: TestClient) -> dict[str, str]:
+    """造一条 partial_failed 运行，并挂上属于它的失败镜媒体任务。"""
+    project = _create_project(client, "RetryGuard")
+    project_id = uuid.UUID(project["id"])
+    run_id = uuid.uuid4()
+    with SessionLocal() as session, session.begin():
+        session.add(
+            WorkflowRun(
+                id=run_id,
+                project_id=project_id,
+                thread_id=str(run_id),
+                status=WorkflowRunStatus.PARTIAL_FAILED,
+                current_stage="partial_failed",
+                started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                finished_at=datetime(2026, 1, 1, 1, tzinfo=timezone.utc),
+            )
+        )
+        session.flush()
+        project_row = session.get(Project, project_id)
+        assert project_row is not None
+        project_row.status = ProjectStatus.PARTIAL_FAILED
+        shot = create_shot(
+            session,
+            project_id=project_id,
+            shot_number=2,
+            status=ShotStatus.FAILED,
+        )
+        session.flush()
+        get_or_create_generation_job(
+            session,
+            project_id=project_id,
+            workflow_run_id=run_id,
+            job_type="image",
+            idempotency_key=media_job_idempotency_key(run_id, 2, "image", 0),
+            provider="mock",
+        )
+        shot_id = shot.id
+    return {
+        "project_id": str(project_id),
+        "shot_id": str(shot_id),
+        "run_id": str(run_id),
+    }
+
+
+def test_partial_failed_project_cannot_start_new_run():
+    app = create_app()
+    with TestClient(app) as client:
+        seeded = _seed_partial_failed_shot(client)
+        blocked = client.post(f"/api/v1/projects/{seeded['project_id']}/runs")
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["message"] == (
+            "项目处于部分失败，请先重试失败镜头，不能新开运行"
+        )
+        assert blocked.json()["detail"]["workflow_run_id"] == seeded["run_id"]
+        progress = _progress(client, seeded["project_id"])
+        assert progress["status"] == "partial_failed"
+        assert progress["workflow_run"]["id"] == seeded["run_id"]
+
+
+def test_shot_retry_invoke_failure_restores_partial_failed():
+    app = create_app()
+    with TestClient(app) as client:
+        seeded = _seed_partial_failed_shot(client)
+        with (
+            patch.object(
+                app.state.graph,
+                "update_state",
+                return_value={"configurable": {"thread_id": "fork"}},
+            ),
+            patch.object(
+                app.state.graph,
+                "invoke",
+                side_effect=RuntimeError("模拟重试失败"),
+            ),
+        ):
+            failed = client.post(f"/api/v1/shots/{seeded['shot_id']}/retry")
+
+        assert failed.status_code == 500
+        assert failed.json()["detail"]["error"] == "模拟重试失败"
+        progress = _progress(client, seeded["project_id"])
+        assert progress["status"] == "partial_failed"
+        assert progress["workflow_run"]["status"] == "partial_failed"
+        assert progress["workflow_run"]["id"] == seeded["run_id"]
+        assert progress["workflow_run"]["last_error"] == "模拟重试失败"
+        assert _shot_by_number(progress, 2)["status"] == "failed"
+        assert _event_count(progress["events"], "shot_retry_failed") == 1
+
+        with (
+            patch.object(
+                app.state.graph,
+                "update_state",
+                return_value={"configurable": {"thread_id": "fork"}},
+            ),
+            patch.object(
+                app.state.graph,
+                "invoke",
+                side_effect=RuntimeError("再次失败"),
+            ),
+        ):
+            again = client.post(f"/api/v1/shots/{seeded['shot_id']}/retry")
+
+        assert again.status_code == 500
+        restored = _progress(client, seeded["project_id"])
+        assert restored["status"] == "partial_failed"
+        assert restored["workflow_run"]["status"] == "partial_failed"
+        assert _shot_by_number(restored, 2)["status"] == "failed"
+        assert _event_count(restored["events"], "shot_retry_started") == 2
+
+
+def test_shot_retry_rejects_newer_unrelated_run():
+    app = create_app()
+    with TestClient(app) as client:
+        seeded = _seed_partial_failed_shot(client)
+        newer_id = uuid.uuid4()
+        with SessionLocal() as session, session.begin():
+            session.add(
+                WorkflowRun(
+                    id=newer_id,
+                    project_id=uuid.UUID(seeded["project_id"]),
+                    thread_id=str(newer_id),
+                    status=WorkflowRunStatus.FAILED,
+                    current_stage="failed",
+                    started_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
+                )
+            )
+
+        rejected = client.post(f"/api/v1/shots/{seeded['shot_id']}/retry")
+        assert rejected.status_code == 409
+        detail = rejected.json()["detail"]
+        assert detail["message"] == (
+            "项目存在更新的运行，与失败镜头所属的部分失败运行不一致，不能重试"
+        )
+        assert detail["workflow_run_id"] == seeded["run_id"]
+        assert detail["latest_workflow_run_id"] == str(newer_id)
+
+        with SessionLocal() as session:
+            shot = session.get(Shot, uuid.UUID(seeded["shot_id"]))
+            owner = session.get(WorkflowRun, uuid.UUID(seeded["run_id"]))
+            assert shot is not None and shot.status == ShotStatus.FAILED
+            assert owner is not None
+            assert owner.status == WorkflowRunStatus.PARTIAL_FAILED
 
 
 def test_failed_shot_retry_reenters_media_chain(monkeypatch):

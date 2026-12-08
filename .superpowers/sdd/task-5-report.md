@@ -31,4 +31,16 @@
 
 `tests/test_api_integration.py` 里 6 个旧用例仍按「只有第 1 镜、终态 `shot_approved`」断言。mock 分镜本来就是 2 镜，主图也已经 fan-out，这些失败在本任务之前就会出现，不是这次 resume 改坏的。完整 DoD 仍属于任务 6。
 
-另外：`partial_failed` 不在活动运行里，用户可以再 `POST /runs` 开一条新运行。retry 认的是该项目最新一条运行；新运行一旦出现，旧的失败镜会 409。重试和「整段重开」现在是两条会互相挡住的路。
+当时的缺口：`partial_failed` 不在活动运行里，可以再 `POST /runs`；retry 又盲取最新运行。见下一节，这条已经收掉。
+
+## 恢复加固（后续）
+
+上一节「整段重开」已经收掉，改成一条更简单的规则，而不是继续盲取最新运行：
+
+- 项目状态为 `partial_failed` 时，`start_run` / `POST /runs` 返回 409：「项目处于部分失败，请先重试失败镜头，不能新开运行」。失败镜头的媒体任务和 checkpoint 都在原运行上。
+- retry 绑定「幂等键含 `:shot{n}:`、且仍为 `partial_failed`」的那条运行。没有媒体任务时，才退回该项目最新的 `partial_failed` 运行。若最新运行不是这一条，409，并带上 `workflow_run_id` 与 `latest_workflow_run_id`。
+- 提交把镜头改成 `pending`、运行改成 `running` 之后，若 `update_state` / `graph.invoke` 失败：镜头收回 `failed`，运行收回 `partial_failed`（`last_error` + `shot_retry_failed`），再返回 500。不再把整次运行打成 `failed`，所以还能再 retry。
+
+设计说明 §6 已记下这三条。测试：`test_partial_failed_project_cannot_start_new_run`、`test_shot_retry_invoke_failure_restores_partial_failed`、`test_shot_retry_rejects_newer_unrelated_run`；回归 `test_failed_shot_retry_reenters_media_chain` 与整图 `failed` 后仍可新开运行。
+
+残留：数据库状态会收回，LangGraph checkpoint 不会。`update_state` 已写下 fork 而 `invoke` 失败时，下次 retry 可能从脏 checkpoint 继续；此时 `start_run` 也被 409 挡住，没有「放弃这次 partial_failed、整项目重开」的出口。`progress` 仍展示最新运行，数据里若已有无关新运行，界面上的 run 与 retry 拒绝的 owner 不是同一条。

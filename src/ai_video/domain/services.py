@@ -78,6 +78,10 @@ class ActiveRunExistsError(RuntimeError):
     """项目已有尚未结束的工作流运行。"""
 
 
+class PartialFailedBlocksNewRunError(RuntimeError):
+    """项目仍是部分失败。新开运行会让失败镜头的 retry 绑错工作流。"""
+
+
 def create_project(
     session: Session,
     title: str,
@@ -128,12 +132,23 @@ def get_active_run(
 
 
 def start_run(session: Session, project_id: uuid.UUID) -> WorkflowRun:
+    """新开一条工作流运行。
+
+    项目状态为 ``partial_failed`` 时拒绝。失败镜头的媒体任务和
+    checkpoint 都在原运行上，此时再 ``start_run`` 会造出更新的无关运行，
+    retry 无法安全绑定。须先 ``POST /shots/{id}/retry``，等项目离开
+    ``partial_failed`` 之后才能新开。
+    """
     # 锁定项目行，使同一项目的并发启动请求串行检查活动运行。
     project = session.scalar(
         select(Project).where(Project.id == project_id).with_for_update()
     )
     if project is None:
         raise ValueError(f"项目不存在：{project_id}")
+    if project.status == ProjectStatus.PARTIAL_FAILED:
+        raise PartialFailedBlocksNewRunError(
+            f"项目处于部分失败，不能新开运行：{project_id}"
+        )
     if get_active_run(session, project_id) is not None:
         raise ActiveRunExistsError(f"项目已有活动运行：{project_id}")
 
