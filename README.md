@@ -34,5 +34,5 @@ python -m venv .venv
 启动开发服务器：
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn ai_video.main:app --reload
+.\.venv\Scripts\python.exe -m uvicorn ai_video.api.main:app --reload
 ```
