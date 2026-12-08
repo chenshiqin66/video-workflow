@@ -159,7 +159,7 @@ def post_review(
         (
             item
             for item in reversed(artifacts)
-            if item.artifact_type == ArtifactType.CONTENT_BUNDLE
+            if item.artifact_type == ArtifactType.STORYBOARD
             and item.status == ArtifactStatus.PENDING_REVIEW
         ),
         None,
@@ -176,6 +176,7 @@ def post_review(
                 resume={
                     "decision": payload.decision.value,
                     "comment": payload.comment,
+                    "redo_from": payload.redo_from,
                 }
             ),
             config={"configurable": {"thread_id": run.thread_id}},

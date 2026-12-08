@@ -1,24 +1,26 @@
-# 任务 6 报告：FastAPI 路由与应用生命周期
+# Task 6 Slice B 实施报告：API、集成测试与 README
 
-## 完成内容
+## 状态
 
-- 新增 `create_app()` 工厂及 `app` 入口，使用 FastAPI lifespan 初始化业务表。
-- lifespan 打开并初始化 `PostgresSaver`，编译 LangGraph 并保存到 `app.state`，退出时释放连接。
-- 实现 `/api/v1` 下的项目、进度、运行、审核、成果、生成任务和事件路由。
-- 启动运行时使用持久化的 `thread_id` 调用图；重复活动运行返回 409，并携带已有运行 ID。
-- 审核仅接受 `awaiting_review` 状态，持久化审核后通过 `Command(resume=...)` 恢复图。
-- 修正 README 中 Uvicorn 入口为 `ai_video.api.main:app`。
+已完成。
 
-## TDD 与验证
+## 实现摘要
 
-1. 先新增创建/获取项目冒烟测试。
-2. 红灯结果：`ModuleNotFoundError: No module named 'ai_video.api'`。
-3. 实现后冒烟测试通过。
-4. 新增活动运行冲突集成测试，验证图进入 `awaiting_review` 且重复启动返回 409。
-5. 完整测试：`16 passed in 1.17s`。
-6. IDE 静态检查：无新增诊断；`git diff --check` 通过。
+- 审核 API 改为查找当前待审的 `storyboard`，审核记录以该 Artifact ID 为目标，不再依赖旧 `CONTENT_BUNDLE`。
+- LangGraph resume 载荷新增 `redo_from`，支持从指定内容角色局部重做。
+- 集成测试覆盖六类 Artifact、`content_approved` 终态、审核事件、story 及下游重做、重启恢复、活动运行 409、审核和启动失败恢复。
+- happy path 与 reject path 均验证项目不创建新的 `GenerationJob`。
+- 新增 reject 缺失 `redo_from` 返回 422 的 API 回归测试。
+- README 更新为切片 B 内容链、总审语义、模型配置、Compose 启停和全量测试命令。
 
-## 注意事项
+## 验证结果
 
-- 本任务按计划只覆盖创建/获取、运行冲突和进度冒烟；审核批准、驳回及跨应用实例恢复的完整端到端测试属于任务 7。
-- 测试依赖本机 `127.0.0.1` 的 PostgreSQL 服务及 `.venv`。
+- 隔离 PostgreSQL 数据库执行 `pytest tests/test_api_integration.py -q`：8 passed。
+- 隔离 PostgreSQL 数据库执行 `pytest tests -q`：53 passed。
+- Python `compileall`：通过。
+- IDE lint：无错误。
+- `git diff --check`：通过。
+
+## 环境说明
+
+默认本地数据库残留旧版本产生的重复 `created_by_task_id`，新唯一索引会在应用启动时拒绝该脏数据。本次未删除用户数据，改用全新隔离数据库完成全量验证；旧库升级前应先清理重复记录。
