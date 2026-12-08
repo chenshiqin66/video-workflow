@@ -121,3 +121,18 @@ class ReviewCreate(BaseModel):
         if self.decision == ReviewDecisionType.REJECT and self.redo_from is None:
             raise ValueError("redo_from is required when decision is reject")
         return self
+
+
+class ShotReviewCreate(BaseModel):
+    decision: ReviewDecisionType
+    comment: str | None = None
+    redo_from: str | None = None
+
+    @model_validator(mode="after")
+    def validate_redo_from(self) -> "ShotReviewCreate":
+        allowed = {"first_frame", "video"}
+        if self.redo_from is not None and self.redo_from not in allowed:
+            raise ValueError("redo_from must be one of first_frame, video")
+        if self.decision == ReviewDecisionType.REJECT and self.redo_from is None:
+            raise ValueError("redo_from is required when decision is reject")
+        return self

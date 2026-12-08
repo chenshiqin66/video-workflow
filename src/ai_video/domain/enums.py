@@ -6,6 +6,8 @@ class ProjectStatus(str, enum.Enum):
     RUNNING = "running"
     AWAITING_REVIEW = "awaiting_review"
     CONTENT_APPROVED = "content_approved"
+    AWAITING_SHOT_REVIEW = "awaiting_shot_review"
+    SHOT_APPROVED = "shot_approved"
     READY_FOR_COMPOSE = "ready_for_compose"
     FAILED = "failed"
 
@@ -14,6 +16,8 @@ class WorkflowRunStatus(str, enum.Enum):
     RUNNING = "running"
     AWAITING_REVIEW = "awaiting_review"
     CONTENT_APPROVED = "content_approved"
+    AWAITING_SHOT_REVIEW = "awaiting_shot_review"
+    SHOT_APPROVED = "shot_approved"
     READY_FOR_COMPOSE = "ready_for_compose"
     FAILED = "failed"
 
@@ -26,6 +30,8 @@ class ArtifactType(str, enum.Enum):
     DIALOGUE = "dialogue"
     STORYBOARD = "storyboard"
     CONTENT_BUNDLE = "content_bundle"
+    VIDEO_PROMPT = "video_prompt"
+    IMAGE_PROMPT = "image_prompt"
 
 
 class ArtifactStatus(str, enum.Enum):
@@ -48,3 +54,23 @@ class GenerationJobStatus(str, enum.Enum):
 class ReviewDecisionType(str, enum.Enum):
     APPROVE = "approve"
     REJECT = "reject"
+
+
+class ShotStatus(str, enum.Enum):
+    PENDING = "pending"
+    GENERATING = "generating"
+    AWAITING_REVIEW = "awaiting_review"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class ReferenceSlotStatus(str, enum.Enum):
+    MISSING = "missing"
+    GENERATING = "generating"
+    READY = "ready"
+    FAILED = "failed"
+
+
+class MediaType(str, enum.Enum):
+    IMAGE = "image"
+    VIDEO = "video"
