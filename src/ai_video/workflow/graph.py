@@ -1,0 +1,55 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from sqlalchemy.orm import Session
+
+from ai_video.config import get_settings
+from ai_video.db import SessionLocal
+from ai_video.workflow.nodes import WorkflowNodes
+from ai_video.workflow.state import GraphState
+
+
+@contextmanager
+def make_checkpointer(
+    database_url: str | None = None,
+) -> Iterator[PostgresSaver]:
+    """创建并初始化同步 PostgreSQL checkpointer。"""
+    url = database_url or get_settings().checkpoint_database_url
+    with PostgresSaver.from_conn_string(url) as checkpointer:
+        checkpointer.setup()
+        yield checkpointer
+
+
+def build_graph(
+    checkpointer: Any,
+    *,
+    session_factory: Callable[[], Session] = SessionLocal,
+    storage_root: str | Path | None = None,
+) -> CompiledStateGraph:
+    settings = get_settings()
+    nodes = WorkflowNodes(
+        session_factory=session_factory,
+        storage_root=storage_root or settings.storage_root,
+    )
+    builder = StateGraph(GraphState)
+    builder.add_node("create_or_load_context", nodes.create_or_load_context)
+    builder.add_node("understand_brief", nodes.understand_brief)
+    builder.add_node("produce_content_bundle", nodes.produce_content_bundle)
+    builder.add_node("await_content_review", nodes.await_content_review)
+    builder.add_node("submit_mock_media_job", nodes.submit_mock_media_job)
+    builder.add_node("await_media_completion", nodes.await_media_completion)
+    builder.add_node("mark_ready_for_compose", nodes.mark_ready_for_compose)
+
+    builder.add_edge(START, "create_or_load_context")
+    builder.add_edge("create_or_load_context", "understand_brief")
+    builder.add_edge("understand_brief", "produce_content_bundle")
+    builder.add_edge("produce_content_bundle", "await_content_review")
+    builder.add_edge("submit_mock_media_job", "await_media_completion")
+    builder.add_edge("await_media_completion", "mark_ready_for_compose")
+    builder.add_edge("mark_ready_for_compose", END)
+    return builder.compile(checkpointer=checkpointer)

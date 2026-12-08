@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 A：骨架验证设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-skeleton-slice.md`  
+> **状态：** 已实现；实施计划已执行，切片 A 于 2026-12-08 通过 DoD 验收
 > **依据：** `AI视频生成系统_需求分析与系统设计说明书.md`  
 > **Superpowers 阶段：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
 
@@ -209,12 +209,12 @@ GET    /api/v1/projects/{project_id}/events
 
 ### 7.2 DoD
 
-- [ ] `docker compose up` 可启动 Postgres
-- [ ] 上述 API 可用
-- [ ] 主图 6 步含 interrupt 跑通
-- [ ] 核心集成测试通过
-- [ ] README 说明：起库、跑 API、跑测试
-- [ ] 本 design spec 已审阅通过；随后输出 implementation plan
+- [x] `docker compose -f infra/docker/docker-compose.yml up -d` 可启动 Postgres
+- [x] 上述 API 可用
+- [x] 主图 7 节点含 interrupt 跑通
+- [x] 核心集成测试通过
+- [x] README 说明：起库、跑 API、跑测试
+- [x] 本 design spec 已审阅通过；implementation plan 已执行
 
 ## 8. 与说明书的关系
 

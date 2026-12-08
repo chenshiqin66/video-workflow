@@ -1,0 +1,106 @@
+import uuid
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ai_video.domain.enums import (
+    ArtifactStatus,
+    ArtifactType,
+    GenerationJobStatus,
+    ProjectStatus,
+    ReviewDecisionType,
+    WorkflowRunStatus,
+)
+
+
+class OrmSchema(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ProjectCreate(BaseModel):
+    title: str
+    source_prompt: str
+    target_duration: int = Field(default=60, gt=0)
+    aspect_ratio: str = "16:9"
+    resolution: str = "1920x1080"
+    frame_rate: float = Field(default=30.0, gt=0)
+    language: str = "zh-CN"
+
+
+class ProjectRead(OrmSchema):
+    id: uuid.UUID
+    title: str
+    source_prompt: str
+    status: ProjectStatus
+    target_duration: int
+    aspect_ratio: str
+    resolution: str
+    frame_rate: float
+    language: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkflowRunRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    thread_id: str
+    status: WorkflowRunStatus
+    current_stage: str
+    started_at: datetime
+    finished_at: datetime | None
+    last_error: str | None
+
+
+class ArtifactRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    artifact_type: ArtifactType
+    title: str
+    version_number: int
+    status: ArtifactStatus
+    content_json: dict[str, Any]
+    schema_version: str
+    created_by_task_id: str | None
+    created_at: datetime
+
+
+class GenerationJobRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    workflow_run_id: uuid.UUID
+    job_type: str
+    status: GenerationJobStatus
+    idempotency_key: str
+    provider: str | None
+    provider_task_id: str | None
+    request_summary: str | None
+    result_uri: str | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkflowEventRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    workflow_run_id: uuid.UUID
+    event_type: str
+    payload_json: dict[str, Any]
+    created_at: datetime
+
+
+class ProgressRead(BaseModel):
+    project_id: uuid.UUID
+    status: ProjectStatus
+    current_stage: str | None = None
+    workflow_run: WorkflowRunRead | None = None
+    artifacts: list[ArtifactRead] = Field(default_factory=list)
+    generation_jobs: list[GenerationJobRead] = Field(default_factory=list)
+    events: list[WorkflowEventRead] = Field(default_factory=list)
+
+
+class ReviewCreate(BaseModel):
+    decision: ReviewDecisionType
+    comment: str | None = None
