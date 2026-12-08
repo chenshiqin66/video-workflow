@@ -1,0 +1,349 @@
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy import Select, func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ai_video.domain.enums import (
+    ArtifactStatus,
+    ArtifactType,
+    GenerationJobStatus,
+    ProjectStatus,
+    ReviewDecisionType,
+    WorkflowRunStatus,
+)
+from ai_video.domain.models import (
+    Artifact,
+    GenerationJob,
+    Project,
+    ReviewDecision,
+    WorkflowEvent,
+    WorkflowRun,
+)
+from ai_video.domain.schemas import (
+    ArtifactRead,
+    GenerationJobRead,
+    ProgressRead,
+    WorkflowEventRead,
+    WorkflowRunRead,
+)
+
+
+ACTIVE_RUN_STATUSES = (
+    WorkflowRunStatus.RUNNING,
+    WorkflowRunStatus.AWAITING_REVIEW,
+)
+
+
+class ActiveRunExistsError(RuntimeError):
+    """项目已有尚未结束的工作流运行。"""
+
+
+def create_project(
+    session: Session,
+    title: str,
+    source_prompt: str,
+    *,
+    target_duration: int = 60,
+    aspect_ratio: str = "16:9",
+    resolution: str = "1920x1080",
+    frame_rate: float = 30.0,
+    language: str = "zh-CN",
+) -> Project:
+    project = Project(
+        id=uuid.uuid4(),
+        title=title,
+        source_prompt=source_prompt,
+        status=ProjectStatus.CREATED,
+        target_duration=target_duration,
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+        frame_rate=frame_rate,
+        language=language,
+    )
+    session.add(project)
+    return project
+
+
+def get_project(session: Session, project_id: uuid.UUID) -> Project | None:
+    return session.get(Project, project_id)
+
+
+def _active_run_query(project_id: uuid.UUID) -> Select[tuple[WorkflowRun]]:
+    return (
+        select(WorkflowRun)
+        .where(
+            WorkflowRun.project_id == project_id,
+            WorkflowRun.status.in_(ACTIVE_RUN_STATUSES),
+        )
+        .order_by(WorkflowRun.started_at.desc(), WorkflowRun.id.desc())
+        .limit(1)
+    )
+
+
+def get_active_run(
+    session: Session, project_id: uuid.UUID
+) -> WorkflowRun | None:
+    session.flush()
+    return session.scalar(_active_run_query(project_id))
+
+
+def start_run(session: Session, project_id: uuid.UUID) -> WorkflowRun:
+    # 锁定项目行，使同一项目的并发启动请求串行检查活动运行。
+    project = session.scalar(
+        select(Project).where(Project.id == project_id).with_for_update()
+    )
+    if project is None:
+        raise ValueError(f"项目不存在：{project_id}")
+    if get_active_run(session, project_id) is not None:
+        raise ActiveRunExistsError(f"项目已有活动运行：{project_id}")
+
+    run_id = uuid.uuid4()
+    run = WorkflowRun(
+        id=run_id,
+        project_id=project_id,
+        thread_id=str(run_id),
+        status=WorkflowRunStatus.RUNNING,
+        current_stage="create_or_load_context",
+    )
+    project.status = ProjectStatus.RUNNING
+    session.add(run)
+    # 模型未声明 ORM relationship，先落库以满足事件的外键顺序。
+    session.flush()
+    append_event(
+        session,
+        project_id=project_id,
+        workflow_run_id=run_id,
+        event_type="run_started",
+        payload_json={},
+    )
+    return run
+
+
+def set_run_stage(
+    session: Session,
+    run: WorkflowRun,
+    stage: str,
+    status: WorkflowRunStatus,
+) -> None:
+    run.current_stage = stage
+    run.status = status
+    if status in (
+        WorkflowRunStatus.READY_FOR_COMPOSE,
+        WorkflowRunStatus.FAILED,
+    ):
+        run.finished_at = datetime.now(timezone.utc)
+    else:
+        run.finished_at = None
+
+    project = session.get(Project, run.project_id)
+    if project is None:
+        raise ValueError(f"项目不存在：{run.project_id}")
+    project.status = ProjectStatus(status.value)
+
+
+def create_artifact(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    artifact_type: ArtifactType,
+    title: str,
+    content_json: dict[str, Any],
+    schema_version: str,
+    status: ArtifactStatus = ArtifactStatus.DRAFT,
+    created_by_task_id: str | None = None,
+    version_number: int | None = None,
+) -> Artifact:
+    if version_number is None:
+        session.flush()
+        latest_version = session.scalar(
+            select(func.max(Artifact.version_number)).where(
+                Artifact.project_id == project_id,
+                Artifact.artifact_type == artifact_type,
+            )
+        )
+        version_number = (latest_version or 0) + 1
+
+    artifact = Artifact(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        artifact_type=artifact_type,
+        title=title,
+        version_number=version_number,
+        status=status,
+        content_json=content_json,
+        schema_version=schema_version,
+        created_by_task_id=created_by_task_id,
+    )
+    session.add(artifact)
+    return artifact
+
+
+def list_artifacts(
+    session: Session, project_id: uuid.UUID
+) -> list[Artifact]:
+    session.flush()
+    return list(
+        session.scalars(
+            select(Artifact)
+            .where(Artifact.project_id == project_id)
+            .order_by(Artifact.created_at, Artifact.id)
+        )
+    )
+
+
+def get_artifact(
+    session: Session, artifact_id: uuid.UUID
+) -> Artifact | None:
+    return session.get(Artifact, artifact_id)
+
+
+def supersede_pending_content(
+    session: Session, project_id: uuid.UUID
+) -> int:
+    artifacts = list(
+        session.scalars(
+            select(Artifact).where(
+                Artifact.project_id == project_id,
+                Artifact.artifact_type == ArtifactType.CONTENT_BUNDLE,
+                Artifact.status == ArtifactStatus.PENDING_REVIEW,
+            )
+        )
+    )
+    for artifact in artifacts:
+        artifact.status = ArtifactStatus.SUPERSEDED
+    return len(artifacts)
+
+
+def create_review(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    workflow_run_id: uuid.UUID,
+    target_type: str,
+    target_id: uuid.UUID,
+    decision: ReviewDecisionType,
+    comment: str | None = None,
+) -> ReviewDecision:
+    review = ReviewDecision(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        workflow_run_id=workflow_run_id,
+        target_type=target_type,
+        target_id=target_id,
+        decision=decision,
+        comment=comment,
+    )
+    session.add(review)
+    return review
+
+
+def get_or_create_mock_media_job(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    workflow_run_id: uuid.UUID,
+    idempotency_key: str,
+) -> tuple[GenerationJob, bool]:
+    existing = session.scalar(
+        select(GenerationJob).where(
+            GenerationJob.idempotency_key == idempotency_key
+        )
+    )
+    if existing is not None:
+        return existing, False
+
+    job = GenerationJob(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        workflow_run_id=workflow_run_id,
+        job_type="mock_video",
+        status=GenerationJobStatus.SUBMITTED,
+        idempotency_key=idempotency_key,
+        provider="mock",
+        provider_task_id=f"mock-{uuid.uuid4()}",
+    )
+    try:
+        # 唯一键处理跨会话并发；保存点避免破坏调用者的整个事务。
+        with session.begin_nested():
+            session.add(job)
+            session.flush()
+    except IntegrityError:
+        existing = session.scalar(
+            select(GenerationJob).where(
+                GenerationJob.idempotency_key == idempotency_key
+            )
+        )
+        if existing is None:
+            raise
+        return existing, False
+    return job, True
+
+
+def mark_job_succeeded(
+    session: Session, job: GenerationJob, result_uri: str
+) -> None:
+    job.status = GenerationJobStatus.SUCCEEDED
+    job.result_uri = result_uri
+    job.error_message = None
+
+
+def append_event(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    workflow_run_id: uuid.UUID,
+    event_type: str,
+    payload_json: dict[str, Any] | None = None,
+) -> WorkflowEvent:
+    event = WorkflowEvent(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        workflow_run_id=workflow_run_id,
+        event_type=event_type,
+        payload_json=payload_json or {},
+    )
+    session.add(event)
+    return event
+
+
+def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
+    session.flush()
+    project = session.get(Project, project_id)
+    if project is None:
+        raise ValueError(f"项目不存在：{project_id}")
+
+    run = session.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.project_id == project_id)
+        .order_by(WorkflowRun.started_at.desc(), WorkflowRun.id.desc())
+        .limit(1)
+    )
+    artifacts = list_artifacts(session, project_id)
+    jobs = list(
+        session.scalars(
+            select(GenerationJob)
+            .where(GenerationJob.project_id == project_id)
+            .order_by(GenerationJob.created_at, GenerationJob.id)
+        )
+    )
+    events = list(
+        session.scalars(
+            select(WorkflowEvent)
+            .where(WorkflowEvent.project_id == project_id)
+            .order_by(WorkflowEvent.created_at, WorkflowEvent.id)
+        )
+    )
+    return ProgressRead(
+        project_id=project.id,
+        status=project.status,
+        current_stage=run.current_stage if run else None,
+        workflow_run=WorkflowRunRead.model_validate(run) if run else None,
+        artifacts=[ArtifactRead.model_validate(item) for item in artifacts],
+        generation_jobs=[
+            GenerationJobRead.model_validate(item) for item in jobs
+        ],
+        events=[WorkflowEventRead.model_validate(item) for item in events],
+    )
