@@ -220,8 +220,14 @@ def _build_shot_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
     return builder.compile()
 
 
-def compile_audio_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
-    """单镜声音子图。output_schema 只有 audio_results，避免污染视觉通道。"""
+def compile_audio_branch(
+    nodes: WorkflowNodes, checkpointer: Any = None
+) -> CompiledStateGraph:
+    """单镜声音子图。output_schema 只有 audio_results，避免污染视觉通道。
+
+    作为父图节点时不传 checkpointer，沿用父图。audio-retry 独立 invoke
+    时传入同一 PostgresSaver，并用单独 thread_id，避免碰到镜头 interrupt。
+    """
     builder = StateGraph(GraphState, output_schema=AudioBranchOutput)
     builder.add_node("resolve_dialogue_text", nodes.resolve_dialogue_text)
     builder.add_node("submit_speech_job", nodes.submit_speech_job)
@@ -247,7 +253,9 @@ def compile_audio_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
     )
     builder.add_edge("audio_branch_done", END)
     builder.add_edge("fail_audio_branch", END)
-    return builder.compile()
+    if checkpointer is None:
+        return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 def build_graph(

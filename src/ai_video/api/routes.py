@@ -7,10 +7,11 @@ from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ai_video.api.deps import get_graph, get_session
+from ai_video.api.deps import get_audio_graph, get_graph, get_session
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    AudioStatus,
     ShotStatus,
     WorkflowRunStatus,
 )
@@ -51,6 +52,7 @@ from ai_video.domain.services import (
     list_artifacts,
     list_shots_for_project,
     mark_run_failed,
+    mark_shot_audio,
     mark_shot_status,
     set_run_stage,
     start_run,
@@ -60,6 +62,7 @@ from ai_video.domain.services import (
 router = APIRouter(prefix="/api/v1")
 SessionDep = Annotated[Session, Depends(get_session)]
 GraphDep = Annotated[Any, Depends(get_graph)]
+AudioGraphDep = Annotated[Any, Depends(get_audio_graph)]
 
 
 def _project_or_404(session: Session, project_id: uuid.UUID):
@@ -424,6 +427,72 @@ def _restore_shot_retry_failure(
     session.commit()
 
 
+def _shot_speech_run(session: Session, shot: Shot) -> WorkflowRun | None:
+    """绑定失败镜头 speech 任务所属运行；没有任务时退回项目最新运行。"""
+    marker = f":shot{shot.shot_number}:speech:"
+    speech_run_ids = list(
+        session.scalars(
+            select(GenerationJob.workflow_run_id).where(
+                GenerationJob.project_id == shot.project_id,
+                GenerationJob.job_type == "speech",
+                GenerationJob.idempotency_key.contains(marker),
+            )
+        )
+    )
+    if speech_run_ids:
+        return session.scalar(
+            select(WorkflowRun)
+            .where(WorkflowRun.id.in_(set(speech_run_ids)))
+            .order_by(WorkflowRun.started_at.desc(), WorkflowRun.id.desc())
+            .limit(1)
+        )
+    return _latest_run(session, shot.project_id)
+
+
+def _next_speech_generation(
+    session: Session, run_id: uuid.UUID, shot_number: int
+) -> int:
+    marker = f":shot{shot_number}:speech:"
+    highest = -1
+    keys = session.scalars(
+        select(GenerationJob.idempotency_key).where(
+            GenerationJob.workflow_run_id == run_id,
+            GenerationJob.job_type == "speech",
+        )
+    )
+    for key in keys:
+        text = str(key)
+        if marker not in text:
+            continue
+        _head, separator, tail = text.rpartition(":gen")
+        if separator and tail.isdigit():
+            highest = max(highest, int(tail))
+    return highest + 1
+
+
+def _parent_dialogue_artifact_id(graph: Any, thread_id: str) -> str | None:
+    snapshot = graph.get_state(_graph_config(thread_id))
+    values = getattr(snapshot, "values", None) or {}
+    if not isinstance(values, dict):
+        return None
+    text = str(values.get("dialogue_artifact_id") or "").strip()
+    return text or None
+
+
+def _restore_audio_retry_failure(
+    session: Session,
+    shot_id: uuid.UUID,
+    error: Exception,
+) -> None:
+    """invoke 失败后收回 audio_status=failed，不改视觉 Run 状态。"""
+    session.rollback()
+    shot = session.get(Shot, shot_id, populate_existing=True)
+    if shot is None:
+        raise RuntimeError(f"声音重试回滚时找不到镜头：{shot_id}") from error
+    mark_shot_audio(session, shot, AudioStatus.FAILED)
+    session.commit()
+
+
 def _next_media_generation(
     session: Session, run_id: uuid.UUID, shot_number: int
 ) -> int:
@@ -653,6 +722,98 @@ def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
         "shot_id": str(shot.id),
         "workflow_run_id": str(run.id),
         "shot_status": shot.status.value,
+        "run_status": run.status.value,
+    }
+
+
+@router.post("/shots/{shot_id}/audio-retry")
+def post_shot_audio_retry(
+    shot_id: uuid.UUID,
+    session: SessionDep,
+    graph: GraphDep,
+    audio_graph: AudioGraphDep,
+):
+    """只重试 audio_status=failed 的镜头声音。独立 thread_id invoke 子图。
+
+    不走 prepare_shot_retry / update_state，避免碰到父图镜头 interrupt。
+    失败时只收回该镜 audio_status，不改视觉 Run 状态。
+    """
+    shot = get_shot(session, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    if shot.audio_status != AudioStatus.FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="只有失败的声音可以重试",
+        )
+
+    run = _shot_speech_run(session, shot)
+    latest = _latest_run(session, shot.project_id)
+    if run is None or latest is None or latest.id != run.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": (
+                    "项目存在更新的运行，与失败镜头所属的运行不一致，不能重试声音"
+                ),
+                "workflow_run_id": str(run.id) if run else None,
+                "latest_workflow_run_id": str(latest.id) if latest else None,
+            },
+        )
+
+    dialogue_id = _parent_dialogue_artifact_id(graph, run.thread_id)
+    if not dialogue_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="缺少对白成果，不能重试声音",
+        )
+
+    generation = _next_speech_generation(session, run.id, shot.shot_number)
+    run_id = run.id
+    project_id = shot.project_id
+    shot_number = shot.shot_number
+    thread_id = run.thread_id
+
+    shot.audio_asset_id = None
+    mark_shot_audio(session, shot, AudioStatus.GENERATING)
+    session.commit()
+
+    retry_config = {
+        "configurable": {
+            "thread_id": f"{thread_id}:audio-retry:{shot_id}:{generation}"
+        }
+    }
+    try:
+        audio_graph.invoke(
+            {
+                "project_id": str(project_id),
+                "workflow_run_id": str(run_id),
+                "dialogue_artifact_id": str(dialogue_id),
+                "shot_id": str(shot_id),
+                "shot_number": shot_number,
+                "audio_generation": generation,
+            },
+            config=retry_config,
+            version="v2",
+        )
+    except Exception as error:
+        _restore_audio_retry_failure(session, shot_id, error)
+        raise _graph_failure_response(error) from error
+
+    session.expire_all()
+    shot = get_shot(session, shot_id)
+    run = session.get(WorkflowRun, run_id)
+    if shot is None or run is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    audio_status = shot.audio_status
+    return {
+        "shot_id": str(shot.id),
+        "workflow_run_id": str(run.id),
+        "audio_status": (
+            audio_status.value
+            if isinstance(audio_status, AudioStatus)
+            else str(audio_status)
+        ),
         "run_status": run.status.value,
     }
 

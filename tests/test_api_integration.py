@@ -18,6 +18,7 @@ from ai_video.domain.services import (
     media_job_idempotency_key,
     set_run_stage,
 )
+from ai_video.audio.providers.mock import MockAudioProvider
 from ai_video.media.providers.mock import MockMediaProvider
 
 
@@ -1127,6 +1128,26 @@ class _FailSecondShotOnce(MockMediaProvider):
         return "succeeded"
 
 
+class _FailSecondSpeechOnce(MockAudioProvider):
+    """第二镜的第一次 TTS 失败，重试抬高 generation 后可以成功。"""
+
+    def __init__(self) -> None:
+        self._failed = False
+        self._fail_ids: set[str] = set()
+
+    def submit_speech(self, *, text: str, output_path):
+        task_id = super().submit_speech(text=text, output_path=output_path)
+        if "我已经准备好继续向前" in text and not self._failed:
+            self._failed = True
+            self._fail_ids.add(task_id)
+        return task_id
+
+    def poll(self, *, provider_task_id: str):
+        if provider_task_id in self._fail_ids:
+            return "failed"
+        return "succeeded"
+
+
 def test_shot_review_resumes_by_shot_id_and_progress_shows_shots_approved():
     """两镜同时待审时必须按 shot_id 点名 interrupt，不能审到另一镜。
 
@@ -1473,6 +1494,126 @@ def test_failed_shot_retry_reenters_media_chain(monkeypatch):
         assert completed["status"] == "shots_approved"
         assert completed["current_stage"] == "shots_approved"
         assert {item["status"] for item in completed["shots"]} == {"approved"}
+
+
+def test_audio_retry_rejects_non_failed():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "AudioRetryGuard")
+        waiting = _progress(client, project_id)
+        ready = _shot_by_number(waiting, 1)
+        assert ready["audio_status"] == "ready"
+        rejected = client.post(f"/api/v1/shots/{ready['id']}/audio-retry")
+        assert rejected.status_code == 409
+        assert "只有失败的声音可以重试" in str(rejected.json()["detail"])
+        missing = client.post(f"/api/v1/shots/{uuid.uuid4()}/audio-retry")
+        assert missing.status_code == 404
+
+
+def test_failed_audio_retry_keeps_shots_approved(monkeypatch):
+    """TTS 失败不挡视觉终态；audio-retry 后该镜 ready，progress 汇总 ready。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioRetry")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert failed["audio_status"] == "failed"
+        assert healthy["audio_status"] == "ready"
+        assert waiting["audio_status"] == "partial_failed"
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["status"] != "partial_failed"
+
+        not_failed = client.post(f"/api/v1/shots/{healthy['id']}/audio-retry")
+        assert not_failed.status_code == 409
+
+        for shot in (healthy, failed):
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+
+        approved_progress = _progress(client, project_id)
+        assert approved_progress["status"] == "shots_approved"
+        assert approved_progress["workflow_run"]["status"] == "shots_approved"
+        assert approved_progress["audio_status"] == "partial_failed"
+        assert _shot_by_number(approved_progress, 2)["audio_status"] == "failed"
+        assert _event_count(approved_progress["events"], "audio_partial_failed") == 1
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert retried.status_code == 200
+        assert retried.json()["shot_id"] == failed["id"]
+        assert retried.json()["workflow_run_id"] == run_id
+
+        done = _progress(client, project_id)
+        assert done["status"] == "shots_approved"
+        assert done["workflow_run"]["status"] == "shots_approved"
+        assert done["status"] != "failed"
+        assert done["workflow_run"]["status"] != "failed"
+        assert _shot_by_number(done, 2)["audio_status"] == "ready"
+        assert _shot_by_number(done, 1)["audio_status"] == "ready"
+        assert done["audio_status"] == "ready"
+        assert f"{run_id}:shot2:speech:gen1" in _idempotency_keys(done, "speech")
+        assert _event_count(done["events"], "audio_partial_failed") == 1
+        assert _event_count(done["events"], "audio_failed") >= 1
+        assert f"{run_id}:shot2:speech:gen1" in [
+            job["idempotency_key"]
+            for job in done["generation_jobs"]
+            if job["job_type"] == "speech" and job["status"] == "succeeded"
+        ]
+        audio_asset_id = _shot_by_number(done, 2)["audio_asset_id"]
+        assert audio_asset_id
+        audio_asset = client.get(f"/api/v1/assets/{audio_asset_id}")
+        assert audio_asset.status_code == 200
+        assert audio_asset.json()["media_type"] == "audio"
+
+        again = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert again.status_code == 409
+
+
+def test_audio_retry_invoke_failure_restores_failed_without_visual_downgrade(
+    monkeypatch,
+):
+    """invoke 失败时收回 audio_status=failed，不改视觉 Run 状态。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioRetryFail")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert failed["audio_status"] == "failed"
+        for shot in (healthy, failed):
+            assert _approve_shot(client, project_id, shot["id"]).status_code == 200
+        approved_progress = _progress(client, project_id)
+        assert approved_progress["status"] == "shots_approved"
+        assert _shot_by_number(approved_progress, 2)["audio_status"] == "failed"
+
+        with patch.object(
+            app.state.audio_graph,
+            "invoke",
+            side_effect=RuntimeError("模拟声音重试失败"),
+        ):
+            broken = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+
+        assert broken.status_code == 500
+        assert broken.json()["detail"]["error"] == "模拟声音重试失败"
+        restored = _progress(client, project_id)
+        assert restored["status"] == "shots_approved"
+        assert restored["workflow_run"]["status"] == "shots_approved"
+        assert restored["status"] != "failed"
+        assert _shot_by_number(restored, 2)["audio_status"] == "failed"
+        assert restored["audio_status"] == "partial_failed"
 
 
 def test_media_max_concurrency_one_still_reaches_shots_approved(monkeypatch):
