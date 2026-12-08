@@ -259,7 +259,12 @@ class Asset(Base):
         ForeignKey("projects.id"), index=True
     )
     media_type: Mapped[MediaType] = mapped_column(
-        Enum(MediaType, values_callable=enum_values, native_enum=False)
+        Enum(
+            MediaType,
+            values_callable=enum_values,
+            native_enum=False,
+            length=32,
+        )
     )
     storage_uri: Mapped[str] = mapped_column(Text)
     mime_type: Mapped[str | None] = mapped_column(String(100), nullable=True)

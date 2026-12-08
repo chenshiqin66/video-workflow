@@ -77,6 +77,10 @@ def ensure_schema(engine: Engine | None = None) -> None:
         connection.execute(
             text("ALTER TABLE shots ADD COLUMN IF NOT EXISTS audio_asset_id UUID")
         )
+        # create_all 不会放宽已有 varchar；composition 长度为 11。
+        connection.execute(
+            text("ALTER TABLE assets ALTER COLUMN media_type TYPE VARCHAR(32)")
+        )
 
 
 def get_session() -> Generator[Session, None, None]:

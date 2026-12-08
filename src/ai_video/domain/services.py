@@ -469,6 +469,134 @@ def speech_job_idempotency_key(
     return f"{workflow_run_id}:shot{shot_number}:speech:gen{generation}"
 
 
+def compose_job_idempotency_key(
+    workflow_run_id: uuid.UUID, generation: int
+) -> str:
+    return f"{workflow_run_id}:compose:gen{generation}"
+
+
+def shots_ready_for_compose(shots: list[Shot]) -> bool:
+    """空列表 False。每镜 approved + audio ready|skipped。"""
+    if not shots:
+        return False
+    for shot in shots:
+        status = (
+            shot.status.value
+            if isinstance(shot.status, ShotStatus)
+            else str(shot.status)
+        )
+        if status != ShotStatus.APPROVED.value:
+            return False
+        if shot.approved_video_asset_id is None:
+            return False
+        audio = (
+            shot.audio_status.value
+            if isinstance(shot.audio_status, AudioStatus)
+            else str(shot.audio_status)
+        )
+        if audio == AudioStatus.READY.value:
+            if shot.audio_asset_id is None:
+                return False
+        elif audio != AudioStatus.SKIPPED.value:
+            return False
+    return True
+
+
+def next_compose_generation(
+    session: Session, workflow_run_id: uuid.UUID
+) -> int:
+    """已有 compose Job 的最大 gen+1，没有则为 0。"""
+    session.flush()
+    keys = session.scalars(
+        select(GenerationJob.idempotency_key).where(
+            GenerationJob.workflow_run_id == workflow_run_id,
+        )
+    )
+    highest = -1
+    for key in keys:
+        text = str(key)
+        if ":compose:" not in text:
+            continue
+        _head, separator, tail = text.rpartition(":gen")
+        if separator and tail.isdigit():
+            highest = max(highest, int(tail))
+    return highest + 1
+
+
+def summarize_composition_status(
+    session: Session,
+    project_id: uuid.UUID,
+    run: WorkflowRun | None,
+) -> tuple[str, uuid.UUID | None]:
+    """成片 progress：ready / failed / idle。不把 audio 事件当合成失败。"""
+    session.flush()
+    if run is None:
+        return "idle", None
+
+    jobs = list(
+        session.scalars(
+            select(GenerationJob)
+            .where(
+                GenerationJob.workflow_run_id == run.id,
+                GenerationJob.job_type == "compose",
+            )
+            .order_by(
+                GenerationJob.created_at.desc(), GenerationJob.id.desc()
+            )
+        )
+    )
+    succeeded_ids = {
+        job.id
+        for job in jobs
+        if (
+            job.status == GenerationJobStatus.SUCCEEDED
+            or getattr(job.status, "value", job.status)
+            == GenerationJobStatus.SUCCEEDED.value
+        )
+    }
+    assets = list(
+        session.scalars(
+            select(Asset)
+            .where(
+                Asset.project_id == project_id,
+                Asset.media_type == MediaType.COMPOSITION,
+            )
+            .order_by(Asset.created_at.desc(), Asset.id.desc())
+        )
+    )
+    for asset in assets:
+        if asset.created_by_job_id in succeeded_ids:
+            return "ready", asset.id
+
+    if jobs:
+        latest = jobs[0]
+        latest_status = (
+            latest.status.value
+            if isinstance(latest.status, GenerationJobStatus)
+            else str(latest.status)
+        )
+        if latest_status == GenerationJobStatus.FAILED.value:
+            return "failed", None
+
+    latest_compose_event = session.scalar(
+        select(WorkflowEvent)
+        .where(
+            WorkflowEvent.workflow_run_id == run.id,
+            WorkflowEvent.event_type.in_(
+                ("compose_failed", "compose_succeeded")
+            ),
+        )
+        .order_by(WorkflowEvent.created_at.desc(), WorkflowEvent.id.desc())
+        .limit(1)
+    )
+    if (
+        latest_compose_event is not None
+        and latest_compose_event.event_type == "compose_failed"
+    ):
+        return "failed", None
+    return "idle", None
+
+
 def resolve_shot_dialogue_text(
     dialogue_json: dict[str, Any],
     *,
@@ -973,6 +1101,9 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
         )
     )
     shots = list_shots_for_project(session, project_id)
+    composition_status, composition_asset_id = summarize_composition_status(
+        session, project_id, run
+    )
     return ProgressRead(
         project_id=project.id,
         status=project.status,
@@ -985,4 +1116,6 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
         events=[WorkflowEventRead.model_validate(item) for item in events],
         shots=[ShotRead.model_validate(item) for item in shots],
         audio_status=summarize_audio_status(shots),
+        composition_status=composition_status,
+        composition_asset_id=composition_asset_id,
     )
