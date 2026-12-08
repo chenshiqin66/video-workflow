@@ -43,8 +43,17 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="Not Found")
         dist = web_dist_dir()
         candidate = dist / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(candidate)
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = None
+        if (
+            full_path
+            and resolved is not None
+            and resolved.is_relative_to(dist.resolve())
+            and resolved.is_file()
+        ):
+            return FileResponse(resolved)
         index = dist / "index.html"
         if index.is_file():
             return FileResponse(index)
