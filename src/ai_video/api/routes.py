@@ -60,6 +60,7 @@ from ai_video.domain.services import (
     mark_run_failed,
     mark_shot_audio,
     mark_shot_status,
+    serialize_shot,
     set_run_stage,
     start_run,
 )
@@ -572,7 +573,10 @@ def _next_media_generation(
 )
 def read_project_shots(project_id: uuid.UUID, session: SessionDep):
     _project_or_404(session, project_id)
-    return list_shots_for_project(session, project_id)
+    return [
+        serialize_shot(session, item)
+        for item in list_shots_for_project(session, project_id)
+    ]
 
 
 @router.get("/shots/{shot_id}", response_model=ShotRead)
@@ -580,7 +584,7 @@ def read_shot(shot_id: uuid.UUID, session: SessionDep):
     shot = get_shot(session, shot_id)
     if shot is None:
         raise HTTPException(status_code=404, detail="镜头不存在")
-    return shot
+    return serialize_shot(session, shot)
 
 
 @router.get(

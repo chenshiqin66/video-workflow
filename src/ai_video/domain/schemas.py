@@ -104,6 +104,7 @@ class ShotRead(OrmSchema):
     dialogue_ref: str | None
     status: ShotStatus
     approved_video_asset_id: uuid.UUID | None
+    preview_video_asset_id: uuid.UUID | None = None
     audio_status: AudioStatus = AudioStatus.PENDING
     audio_asset_id: uuid.UUID | None = None
     sort_order: int

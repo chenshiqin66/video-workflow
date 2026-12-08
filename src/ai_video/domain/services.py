@@ -949,6 +949,45 @@ def list_shots_for_project(
     )
 
 
+def preview_video_asset_id_for_shot(
+    session: Session, shot: Shot
+) -> uuid.UUID | None:
+    if shot.approved_video_asset_id is not None:
+        return shot.approved_video_asset_id
+    marker = f":shot{shot.shot_number}:video:"
+    job = session.scalar(
+        select(GenerationJob)
+        .where(
+            GenerationJob.project_id == shot.project_id,
+            GenerationJob.job_type == "video",
+            GenerationJob.status == GenerationJobStatus.SUCCEEDED,
+            GenerationJob.idempotency_key.contains(marker),
+        )
+        .order_by(GenerationJob.created_at.desc(), GenerationJob.id.desc())
+        .limit(1)
+    )
+    if job is None:
+        return None
+    asset = session.scalar(
+        select(Asset).where(
+            Asset.created_by_job_id == job.id,
+            Asset.media_type == MediaType.VIDEO,
+        )
+    )
+    return None if asset is None else asset.id
+
+
+def serialize_shot(session: Session, shot: Shot) -> ShotRead:
+    data = ShotRead.model_validate(shot)
+    return data.model_copy(
+        update={
+            "preview_video_asset_id": preview_video_asset_id_for_shot(
+                session, shot
+            )
+        }
+    )
+
+
 @dataclass(frozen=True)
 class CappedStoryboardShots:
     """按列表顺序保留的分镜条目。shot_number 已重写为 1..N。"""
@@ -1300,7 +1339,7 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
             GenerationJobRead.model_validate(item) for item in jobs
         ],
         events=[WorkflowEventRead.model_validate(item) for item in events],
-        shots=[ShotRead.model_validate(item) for item in shots],
+        shots=[serialize_shot(session, item) for item in shots],
         audio_status=summarize_audio_status(shots),
         composition_status=composition_status,
         composition_asset_id=composition_asset_id,
