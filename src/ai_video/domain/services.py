@@ -1,6 +1,7 @@
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from sqlalchemy import Select, func, select
@@ -86,6 +87,21 @@ class PartialFailedBlocksNewRunError(RuntimeError):
 
 class TerminalProjectBlocksNewRunError(RuntimeError):
     """项目已是 shots_approved 或 composed，禁止再开新运行。"""
+
+
+class ComposeNotReadyError(RuntimeError):
+    """齐套门槛未过。自动路径应静默跳过，POST 路径映射 409。"""
+
+
+@dataclass
+class ComposeAttempt:
+    """一次合成尝试的结果。未齐套的自动路径只置 skipped_unready。"""
+
+    performed: bool
+    succeeded: bool
+    skipped_unready: bool
+    asset_id: uuid.UUID | None
+    error: str | None
 
 
 def create_project(
@@ -521,6 +537,176 @@ def next_compose_generation(
         if separator and tail.isdigit():
             highest = max(highest, int(tail))
     return highest + 1
+
+
+def _shots_for_compose(
+    session: Session,
+    project_id: uuid.UUID,
+    shot_ids: list[uuid.UUID],
+) -> list[Shot] | None:
+    """按传入顺序取出本次物化镜。缺行或不属于项目则视为不齐套。"""
+    shots: list[Shot] = []
+    for shot_id in shot_ids:
+        shot = session.get(Shot, shot_id)
+        if shot is None or shot.project_id != project_id:
+            return None
+        shots.append(shot)
+    return shots
+
+
+def _compose_shot_payloads(session: Session, shots: list[Shot]) -> list[dict[str, Any]]:
+    payloads: list[dict[str, Any]] = []
+    for shot in shots:
+        video = (
+            session.get(Asset, shot.approved_video_asset_id)
+            if shot.approved_video_asset_id is not None
+            else None
+        )
+        audio = (
+            shot.audio_status.value
+            if isinstance(shot.audio_status, AudioStatus)
+            else str(shot.audio_status)
+        )
+        skipped = audio != AudioStatus.READY.value
+        audio_uri = None
+        if not skipped and shot.audio_asset_id is not None:
+            audio_asset = session.get(Asset, shot.audio_asset_id)
+            audio_uri = audio_asset.storage_uri if audio_asset else None
+        payloads.append(
+            {
+                "shot_number": shot.shot_number,
+                "video_uri": video.storage_uri if video else None,
+                "audio_uri": audio_uri,
+                "duration_seconds": shot.duration_seconds,
+                "audio_skipped": skipped,
+            }
+        )
+    return payloads
+
+
+def _keep_shots_approved(session: Session, run: WorkflowRun) -> None:
+    if run.status != WorkflowRunStatus.SHOTS_APPROVED:
+        set_run_stage(
+            session, run, "shots_approved", WorkflowRunStatus.SHOTS_APPROVED
+        )
+
+
+def compose_if_ready(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    workflow_run_id: uuid.UUID,
+    shot_ids: list[uuid.UUID],
+    storage_root: Path,
+    require_ready: bool,
+) -> ComposeAttempt:
+    """门槛过则落 compose Job 并调合成器；自动路径未齐则静默跳过。"""
+    from ai_video.compose.runtime import get_composer
+    from ai_video.config import get_settings
+
+    session.flush()
+    shots = _shots_for_compose(session, project_id, shot_ids)
+    ready = shots is not None and shots_ready_for_compose(shots)
+    if not ready:
+        if require_ready:
+            raise ComposeNotReadyError("镜头尚未齐套，不能合成")
+        return ComposeAttempt(
+            performed=False,
+            succeeded=False,
+            skipped_unready=True,
+            asset_id=None,
+            error=None,
+        )
+    assert shots is not None
+
+    run = session.get(WorkflowRun, workflow_run_id)
+    if run is None or run.project_id != project_id:
+        raise ValueError(f"工作流运行不存在或不属于项目：{workflow_run_id}")
+
+    settings = get_settings()
+    generation = next_compose_generation(session, workflow_run_id)
+    job, _created = get_or_create_generation_job(
+        session,
+        project_id=project_id,
+        workflow_run_id=workflow_run_id,
+        job_type="compose",
+        idempotency_key=compose_job_idempotency_key(workflow_run_id, generation),
+        provider=settings.compose_mode,
+    )
+    session.flush()
+    output_path = (
+        Path(storage_root) / str(project_id) / "compose" / f"{job.id}.mp4"
+    )
+    payloads = _compose_shot_payloads(session, shots)
+    silent_shots = [
+        {
+            "shot_id": str(shot.id),
+            "shot_number": shot.shot_number,
+            "duration_seconds": shot.duration_seconds,
+        }
+        for shot, payload in zip(shots, payloads)
+        if payload["audio_skipped"]
+    ]
+    try:
+        composer = get_composer()
+        composer.compose(shots=payloads, output_path=output_path)
+        if not output_path.is_file() or output_path.stat().st_size <= 0:
+            raise RuntimeError("成片输出为空")
+    except Exception as error:
+        error_message = str(error) or error.__class__.__name__
+        job.status = GenerationJobStatus.FAILED
+        job.error_message = error_message
+        _keep_shots_approved(session, run)
+        append_event(
+            session,
+            project_id=project_id,
+            workflow_run_id=workflow_run_id,
+            event_type="compose_failed",
+            payload_json={
+                "error": error_message,
+                "error_type": error.__class__.__name__,
+                "job_id": str(job.id),
+            },
+        )
+        return ComposeAttempt(
+            performed=True,
+            succeeded=False,
+            skipped_unready=False,
+            asset_id=None,
+            error=error_message,
+        )
+
+    storage_uri = str(output_path)
+    mark_job_succeeded(session, job, storage_uri)
+    asset = create_asset(
+        session,
+        project_id=project_id,
+        media_type=MediaType.COMPOSITION,
+        storage_uri=storage_uri,
+        mime_type="video/mp4",
+        created_by_job_id=job.id,
+    )
+    session.flush()
+    set_run_stage(session, run, "composed", WorkflowRunStatus.COMPOSED)
+    append_event(
+        session,
+        project_id=project_id,
+        workflow_run_id=workflow_run_id,
+        event_type="compose_succeeded",
+        payload_json={
+            "asset_id": str(asset.id),
+            "job_id": str(job.id),
+            "generation": generation,
+            "silent_shots": silent_shots,
+        },
+    )
+    return ComposeAttempt(
+        performed=True,
+        succeeded=True,
+        skipped_unready=False,
+        asset_id=asset.id,
+        error=None,
+    )
 
 
 def summarize_composition_status(

@@ -41,6 +41,7 @@ from ai_video.domain.services import (
     approve_content_artifacts,
     bind_slot_asset,
     TERMINAL_RUN_STATUSES,
+    compose_if_ready,
     create_artifact,
     create_asset,
     get_artifact,
@@ -1841,6 +1842,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             if run.status in (
                 WorkflowRunStatus.SHOTS_APPROVED,
                 WorkflowRunStatus.PARTIAL_FAILED,
+                WorkflowRunStatus.COMPOSED,
             ):
                 return {}
             db_shots: list[Shot] = []
@@ -1899,6 +1901,15 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 event_type=event_type,
                 payload_json={"shot_results": results},
             )
+            if terminal == WorkflowRunStatus.SHOTS_APPROVED:
+                compose_if_ready(
+                    session,
+                    project_id=project_id,
+                    workflow_run_id=run_id,
+                    shot_ids=[shot.id for shot in db_shots],
+                    storage_root=self.storage_root,
+                    require_ready=False,
+                )
         return {}
 
     def join_audio(self, state: GraphState) -> dict:

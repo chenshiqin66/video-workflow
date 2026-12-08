@@ -1,24 +1,35 @@
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from ai_video.db import SessionLocal, init_db
 from ai_video.domain.enums import (
     AudioStatus,
     GenerationJobStatus,
     MediaType,
+    ProjectStatus,
     ShotStatus,
+    WorkflowRunStatus,
 )
+from ai_video.domain.models import Asset, GenerationJob, Project, WorkflowEvent, WorkflowRun
 from ai_video.domain.services import (
+    ComposeNotReadyError,
     append_event,
     build_progress,
+    compose_if_ready,
     compose_job_idempotency_key,
     create_asset,
     create_project,
+    create_shot,
     get_or_create_generation_job,
     mark_job_succeeded,
+    mark_shot_audio,
+    mark_shot_status,
     next_compose_generation,
+    set_run_stage,
     shots_ready_for_compose,
     start_run,
     summarize_composition_status,
@@ -240,3 +251,241 @@ def test_summarize_composition_status_failed_from_job_or_event_not_audio(
     idle_progress = build_progress(session, idle_project.id)
     assert idle_progress.composition_status == "idle"
     assert idle_progress.composition_asset_id is None
+
+
+def _seed_approved_shots(
+    session,
+    tmp_path: Path,
+    *,
+    audio_status: AudioStatus = AudioStatus.READY,
+):
+    project = create_project(session, title="compose-gate", source_prompt="p")
+    session.flush()
+    run = start_run(session, project.id)
+    session.flush()
+    shot_ids: list[uuid.UUID] = []
+    for number in (1, 2):
+        shot = create_shot(
+            session,
+            project_id=project.id,
+            shot_number=number,
+            duration_seconds=2.0,
+            status=ShotStatus.APPROVED,
+        )
+        session.flush()
+        video_path = tmp_path / f"shot{number}.mp4"
+        video_path.write_bytes(b"video")
+        video = create_asset(
+            session,
+            project_id=project.id,
+            media_type=MediaType.VIDEO,
+            storage_uri=str(video_path),
+            mime_type="video/mp4",
+        )
+        session.flush()
+        mark_shot_status(
+            session, shot, ShotStatus.APPROVED, approved_video_asset_id=video.id
+        )
+        if audio_status == AudioStatus.READY:
+            audio_path = tmp_path / f"shot{number}.wav"
+            audio_path.write_bytes(b"audio")
+            audio = create_asset(
+                session,
+                project_id=project.id,
+                media_type=MediaType.AUDIO,
+                storage_uri=str(audio_path),
+                mime_type="audio/wav",
+            )
+            session.flush()
+            mark_shot_audio(
+                session, shot, AudioStatus.READY, audio_asset_id=audio.id
+            )
+        else:
+            mark_shot_audio(session, shot, audio_status)
+        shot_ids.append(shot.id)
+    set_run_stage(session, run, "shots_approved", WorkflowRunStatus.SHOTS_APPROVED)
+    session.flush()
+    return project, run, shot_ids
+
+
+def _compose_events(session, run_id: uuid.UUID) -> list[str]:
+    return [
+        event.event_type
+        for event in session.scalars(
+            select(WorkflowEvent)
+            .where(WorkflowEvent.workflow_run_id == run_id)
+            .order_by(WorkflowEvent.created_at, WorkflowEvent.id)
+        )
+    ]
+
+
+def test_compose_if_ready_skips_silently_when_audio_not_ready(session, tmp_path):
+    project, run, shot_ids = _seed_approved_shots(
+        session, tmp_path, audio_status=AudioStatus.FAILED
+    )
+
+    attempt = compose_if_ready(
+        session,
+        project_id=project.id,
+        workflow_run_id=run.id,
+        shot_ids=shot_ids,
+        storage_root=tmp_path,
+        require_ready=False,
+    )
+
+    assert attempt.performed is False
+    assert attempt.succeeded is False
+    assert attempt.skipped_unready is True
+    assert attempt.asset_id is None
+    assert attempt.error is None
+    session.flush()
+    run = session.get(WorkflowRun, run.id)
+    assert run.status == WorkflowRunStatus.SHOTS_APPROVED
+    project_row = session.get(Project, project.id)
+    assert project_row.status == ProjectStatus.SHOTS_APPROVED
+    assert "compose_failed" not in _compose_events(session, run.id)
+    assert "compose_succeeded" not in _compose_events(session, run.id)
+    jobs = list(
+        session.scalars(
+            select(GenerationJob).where(
+                GenerationJob.workflow_run_id == run.id,
+                GenerationJob.job_type == "compose",
+            )
+        )
+    )
+    assert jobs == []
+    assets = list(
+        session.scalars(
+            select(Asset).where(
+                Asset.project_id == project.id,
+                Asset.media_type == MediaType.COMPOSITION,
+            )
+        )
+    )
+    assert assets == []
+    progress = build_progress(session, project.id)
+    assert progress.composition_status == "idle"
+
+
+def test_compose_if_ready_raises_when_require_ready_and_unready(session, tmp_path):
+    project, run, shot_ids = _seed_approved_shots(
+        session, tmp_path, audio_status=AudioStatus.PENDING
+    )
+
+    with pytest.raises(ComposeNotReadyError):
+        compose_if_ready(
+            session,
+            project_id=project.id,
+            workflow_run_id=run.id,
+            shot_ids=shot_ids,
+            storage_root=tmp_path,
+            require_ready=True,
+        )
+
+    session.flush()
+    run = session.get(WorkflowRun, run.id)
+    assert run.status == WorkflowRunStatus.SHOTS_APPROVED
+    assert "compose_failed" not in _compose_events(session, run.id)
+
+
+def test_compose_if_ready_succeeds_and_marks_composed(session, tmp_path):
+    project, run, shot_ids = _seed_approved_shots(session, tmp_path)
+
+    attempt = compose_if_ready(
+        session,
+        project_id=project.id,
+        workflow_run_id=run.id,
+        shot_ids=shot_ids,
+        storage_root=tmp_path,
+        require_ready=False,
+    )
+
+    assert attempt.performed is True
+    assert attempt.succeeded is True
+    assert attempt.skipped_unready is False
+    assert attempt.asset_id is not None
+    assert attempt.error is None
+    session.flush()
+    run = session.get(WorkflowRun, run.id)
+    assert run.status == WorkflowRunStatus.COMPOSED
+    assert run.current_stage == "composed"
+    project_row = session.get(Project, project.id)
+    assert project_row.status == ProjectStatus.COMPOSED
+    events = _compose_events(session, run.id)
+    assert "compose_succeeded" in events
+    assert "compose_failed" not in events
+    job = session.scalar(
+        select(GenerationJob).where(
+            GenerationJob.workflow_run_id == run.id,
+            GenerationJob.job_type == "compose",
+        )
+    )
+    assert job is not None
+    assert job.idempotency_key == compose_job_idempotency_key(run.id, 0)
+    assert job.status == GenerationJobStatus.SUCCEEDED
+    asset = session.get(Asset, attempt.asset_id)
+    assert asset.media_type == MediaType.COMPOSITION
+    assert asset.created_by_job_id == job.id
+    assert Path(asset.storage_uri).is_file()
+    assert Path(asset.storage_uri).name == f"{job.id}.mp4"
+    progress = build_progress(session, project.id)
+    assert progress.composition_status == "ready"
+    assert progress.composition_asset_id == asset.id
+
+
+def test_compose_if_ready_composer_error_keeps_shots_approved(
+    session, tmp_path, monkeypatch
+):
+    project, run, shot_ids = _seed_approved_shots(session, tmp_path)
+
+    class BoomComposer:
+        def compose(self, *, shots, output_path):
+            del shots, output_path
+            raise RuntimeError("合成器炸掉了")
+
+    monkeypatch.setattr(
+        "ai_video.compose.runtime.get_composer", lambda: BoomComposer()
+    )
+
+    attempt = compose_if_ready(
+        session,
+        project_id=project.id,
+        workflow_run_id=run.id,
+        shot_ids=shot_ids,
+        storage_root=tmp_path,
+        require_ready=True,
+    )
+
+    assert attempt.performed is True
+    assert attempt.succeeded is False
+    assert attempt.skipped_unready is False
+    assert attempt.asset_id is None
+    assert "合成器炸掉了" in (attempt.error or "")
+    session.flush()
+    run = session.get(WorkflowRun, run.id)
+    assert run.status == WorkflowRunStatus.SHOTS_APPROVED
+    project_row = session.get(Project, project.id)
+    assert project_row.status == ProjectStatus.SHOTS_APPROVED
+    events = _compose_events(session, run.id)
+    assert "compose_failed" in events
+    assert "compose_succeeded" not in events
+    job = session.scalar(
+        select(GenerationJob).where(
+            GenerationJob.workflow_run_id == run.id,
+            GenerationJob.job_type == "compose",
+        )
+    )
+    assert job.status == GenerationJobStatus.FAILED
+    assert "合成器炸掉了" in (job.error_message or "")
+    assets = list(
+        session.scalars(
+            select(Asset).where(
+                Asset.project_id == project.id,
+                Asset.media_type == MediaType.COMPOSITION,
+            )
+        )
+    )
+    assert assets == []
+    progress = build_progress(session, project.id)
+    assert progress.composition_status == "failed"
+    assert progress.composition_asset_id is None

@@ -122,10 +122,16 @@ def _first_frame(client: TestClient, shot_id: str) -> dict:
 
 
 def _assert_media_bundle(client: TestClient, progress: dict) -> None:
-    """多镜已汇合：每镜首帧槽 ready，且各有 image / video 素材和任务。"""
-    assert progress["status"] == "shots_approved"
-    assert progress["current_stage"] == "shots_approved"
-    assert progress["workflow_run"]["status"] == "shots_approved"
+    """多镜已汇合：每镜首帧槽 ready，且各有 image / video 素材和任务。
+
+    声音齐套时 join_shots 会自动成片，终态是 composed，但仍有 shots_approved 事件。
+    """
+    assert progress["status"] == "composed"
+    assert progress["current_stage"] == "composed"
+    assert progress["workflow_run"]["status"] == "composed"
+    assert _event_count(progress["events"], "shots_approved") == 1
+    assert progress["composition_status"] == "ready"
+    assert progress["composition_asset_id"]
     shots = progress["shots"]
     assert len(shots) >= 2
     assert {shot["status"] for shot in shots} == {"approved"}
@@ -291,6 +297,7 @@ def test_happy_path_reaches_shots_approved():
             "video_job_submitted",
             "shot_approved",
             "shots_approved",
+            "compose_succeeded",
             "speech_job_submitted",
         } <= {event["event_type"] for event in events}
         shot_count = len(completed_body["shots"])
@@ -298,6 +305,7 @@ def test_happy_path_reaches_shots_approved():
         assert _event_count(events, "shots_materialized") == 1
         assert _event_count(events, "shot_approved") == shot_count
         assert _event_count(events, "shots_approved") == 1
+        assert _event_count(events, "compose_succeeded") == 1
         assert _event_count(events, "image_job_submitted") == shot_count
         assert _event_count(events, "video_job_submitted") == shot_count
         assert _event_count(events, "speech_job_submitted") == shot_count
@@ -328,7 +336,7 @@ def test_happy_path_reaches_shots_approved():
 
 
 def test_new_run_after_shots_approved_returns_409():
-    """shots_approved 后禁止新开运行，须走成片而不是再开一轮。"""
+    """视觉汇合并自动成片后禁止新开运行，须走成片接口而不是再开一轮。"""
     app = create_app()
     with TestClient(app) as client:
         project_id = _run_to_shot_review(client, "Rematerialize")
@@ -337,14 +345,15 @@ def test_new_run_after_shots_approved_returns_409():
         for shot in first["shots"]:
             assert _approve_shot(client, project_id, shot["id"]).status_code == 200
         done = _progress(client, project_id)
-        assert done["status"] == "shots_approved"
+        assert done["status"] == "composed"
+        assert _event_count(done["events"], "shots_approved") == 1
 
         second = client.post(f"/api/v1/projects/{project_id}/runs")
         assert second.status_code == 409
         assert "终态" in second.json()["detail"]["message"]
         assert second.json()["detail"]["workflow_run_id"] == first_run_id
         progress = _progress(client, project_id)
-        assert progress["status"] == "shots_approved"
+        assert progress["status"] == "composed"
         assert progress["workflow_run"]["id"] == first_run_id
 
 
@@ -758,9 +767,10 @@ def test_shot_asset_reads_and_shot_review_approve():
             assert other.status_code == 200
 
         completed = client.get(f"/api/v1/projects/{project_id}/progress").json()
-        assert completed["status"] == "shots_approved"
-        assert completed["current_stage"] == "shots_approved"
-        assert completed["workflow_run"]["status"] == "shots_approved"
+        assert completed["status"] == "composed"
+        assert completed["current_stage"] == "composed"
+        assert completed["workflow_run"]["status"] == "composed"
+        assert _event_count(completed["events"], "shots_approved") == 1
         job_types = {job["job_type"] for job in completed["generation_jobs"]}
         assert {"image", "video"} <= job_types
         assert {shot["status"] for shot in completed["shots"]} == {"approved"}
@@ -1200,11 +1210,12 @@ def test_shot_review_resumes_by_shot_id_and_progress_shows_shots_approved():
         }
 
         completed = _progress(client, project_id)
-        assert completed["status"] == "shots_approved"
-        assert completed["current_stage"] == "shots_approved"
-        assert completed["workflow_run"]["status"] == "shots_approved"
+        assert completed["status"] == "composed"
+        assert completed["current_stage"] == "composed"
+        assert completed["workflow_run"]["status"] == "composed"
         assert {item["status"] for item in completed["shots"]} == {"approved"}
         assert _event_count(completed["events"], "shots_approved") == 1
+        assert _event_count(completed["events"], "compose_succeeded") == 1
 
 
 def _seed_partial_failed_shot(client: TestClient) -> dict[str, str]:
@@ -1478,9 +1489,10 @@ def test_failed_shot_retry_reenters_media_chain(monkeypatch):
             ).target_id
         ) == failed["id"]
         completed = _progress(client, project_id)
-        assert completed["status"] == "shots_approved"
-        assert completed["current_stage"] == "shots_approved"
+        assert completed["status"] == "composed"
+        assert completed["current_stage"] == "composed"
         assert {item["status"] for item in completed["shots"]} == {"approved"}
+        assert _event_count(completed["events"], "shots_approved") == 1
 
 
 def test_audio_retry_rejects_non_failed():
@@ -1531,6 +1543,15 @@ def test_failed_audio_retry_keeps_shots_approved(monkeypatch):
         assert approved_progress["audio_status"] == "partial_failed"
         assert _shot_by_number(approved_progress, 2)["audio_status"] == "failed"
         assert _event_count(approved_progress["events"], "audio_partial_failed") == 1
+        assert _event_count(approved_progress["events"], "shots_approved") == 1
+        assert _event_count(approved_progress["events"], "compose_succeeded") == 0
+        assert _event_count(approved_progress["events"], "compose_failed") == 0
+        assert approved_progress["composition_status"] == "idle"
+        assert approved_progress["composition_asset_id"] is None
+        assert not any(
+            job["job_type"] == "compose"
+            for job in approved_progress["generation_jobs"]
+        )
 
         retried = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
         assert retried.status_code == 200
@@ -1622,13 +1643,15 @@ def test_audio_retry_during_shot_review_preserves_pending_interrupts(monkeypatch
             assert approved.status_code == 200
 
         done = _progress(client, project_id)
-        assert done["status"] == "shots_approved"
-        assert done["workflow_run"]["status"] == "shots_approved"
-        assert done["current_stage"] == "shots_approved"
+        assert done["status"] == "composed"
+        assert done["workflow_run"]["status"] == "composed"
+        assert done["current_stage"] == "composed"
         assert {item["status"] for item in done["shots"]} == {"approved"}
         assert _shot_by_number(done, 2)["audio_status"] == "ready"
         assert _shot_by_number(done, 1)["audio_status"] == "ready"
         assert done["audio_status"] == "ready"
+        assert _event_count(done["events"], "shots_approved") == 1
+        assert _event_count(done["events"], "compose_succeeded") == 1
 
 
 def test_audio_retry_invoke_failure_restores_failed_without_visual_downgrade(

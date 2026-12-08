@@ -231,6 +231,7 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
     assert "materialize_shot_1" not in graph.builder.nodes
     assert "materialize_all_shots" in graph.builder.nodes
     assert "join_shots" in graph.builder.nodes
+    assert ("join_shots", END) in graph.builder.edges
     assert "shot_branch" in graph.builder.nodes
     assert "audio_branch" in graph.builder.nodes
     assert "join_audio" in graph.builder.nodes
@@ -314,11 +315,11 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
     with SessionLocal() as session:
         assert (
             get_project(session, project_id).status
-            == ProjectStatus.SHOTS_APPROVED
+            == ProjectStatus.COMPOSED
         )
         run = session.get(WorkflowRun, run_id)
-        assert run.status == WorkflowRunStatus.SHOTS_APPROVED
-        assert run.current_stage == "shots_approved"
+        assert run.status == WorkflowRunStatus.COMPOSED
+        assert run.current_stage == "composed"
         assert run.finished_at is not None
         artifacts = list(
             session.scalars(
@@ -420,7 +421,65 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
     assert all(Path(item.storage_uri).is_file() for item in assets)
     assert len(shot_events) == 2
     assert len(joined) == 1
+    composition_assets = [
+        item for item in assets if item.media_type == MediaType.COMPOSITION
+    ]
+    compose_jobs = [job for job in jobs if job.job_type == "compose"]
+    assert len(composition_assets) == 1
+    assert len(compose_jobs) == 1
+    assert compose_jobs[0].idempotency_key == f"{run_id}:compose:gen0"
+    assert compose_jobs[0].status == GenerationJobStatus.SUCCEEDED
+    with SessionLocal() as session:
+        compose_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "compose_succeeded",
+                )
+            )
+        )
+        failed_compose = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "compose_failed",
+                )
+            )
+        )
+    assert len(compose_events) == 1
+    assert failed_compose == []
+    assert "compose" not in graph.builder.nodes
     assert reviewed.interrupts
+
+
+def test_join_shots_noop_when_already_composed(storage_root):
+    """合成成功后二次汇合必须空返回，否则会把 composed 打成 failed。"""
+    project_id, run_id, _ = _create_run()
+    with SessionLocal() as session, session.begin():
+        run = session.get(WorkflowRun, run_id)
+        set_run_stage(session, run, "composed", WorkflowRunStatus.COMPOSED)
+        shot = create_shot(
+            session,
+            project_id=project_id,
+            shot_number=1,
+            status=ShotStatus.APPROVED,
+        )
+        session.flush()
+        shot_id = shot.id
+    nodes = WorkflowNodes(session_factory=SessionLocal, storage_root=storage_root)
+    result = nodes.join_shots(
+        {
+            "project_id": str(project_id),
+            "workflow_run_id": str(run_id),
+            "shot_ids": [str(shot_id)],
+            "shot_results": [{"shot_id": str(shot_id), "status": "failed"}],
+        }
+    )
+    assert result == {}
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.COMPOSED
+        assert run.last_error is None
 
 
 def test_route_materialized_shots_fans_out_visual_and_audio():
@@ -539,9 +598,25 @@ def test_empty_dialogue_skips_audio_and_summarizes_ready(monkeypatch, storage_ro
         pending = _shot_interrupts(step)
     assert not pending
     with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.COMPOSED
         assert (
-            session.get(WorkflowRun, run_id).status
-            == WorkflowRunStatus.SHOTS_APPROVED
+            session.scalar(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "shots_approved",
+                )
+            )
+            is not None
+        )
+        assert (
+            session.scalar(
+                select(Asset).where(
+                    Asset.project_id == project_id,
+                    Asset.media_type == MediaType.COMPOSITION,
+                )
+            )
+            is not None
         )
     assert reviewed.interrupts
 
@@ -644,6 +719,33 @@ def test_speech_poll_failed_does_not_block_visual_shots_approved(
         assert (
             get_project(session, project_id).status
             == ProjectStatus.SHOTS_APPROVED
+        )
+        assert (
+            session.scalar(
+                select(Asset).where(
+                    Asset.project_id == project_id,
+                    Asset.media_type == MediaType.COMPOSITION,
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "compose_failed",
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "shots_approved",
+                )
+            )
+            is not None
         )
     assert reviewed.interrupts
 
@@ -948,7 +1050,7 @@ def test_reject_video_keeps_first_frame(monkeypatch, storage_root):
     with SessionLocal() as session:
         assert (
             get_project(session, project_id).status
-            == ProjectStatus.SHOTS_APPROVED
+            == ProjectStatus.COMPOSED
         )
 
 
@@ -1041,7 +1143,7 @@ def test_reject_first_frame_regenerates_both(monkeypatch, storage_root):
     with SessionLocal() as session:
         assert (
             get_project(session, project_id).status
-            == ProjectStatus.SHOTS_APPROVED
+            == ProjectStatus.COMPOSED
         )
 
 
@@ -1178,6 +1280,26 @@ def test_one_shot_job_failure_joins_partial_failed(monkeypatch, storage_root):
         assert failed_job.status == GenerationJobStatus.FAILED
         assert (
             session.scalar(
+                select(Asset).where(
+                    Asset.project_id == project_id,
+                    Asset.media_type == MediaType.COMPOSITION,
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type.in_(
+                        ("compose_succeeded", "compose_failed")
+                    ),
+                )
+            )
+            is None
+        )
+        assert (
+            session.scalar(
                 select(GenerationJob).where(
                     GenerationJob.idempotency_key == f"{run_id}:shot2:video:gen0"
                 )
@@ -1235,7 +1357,7 @@ def test_concurrency_gate_one_still_approves_all_shots(monkeypatch, storage_root
     with SessionLocal() as session:
         assert (
             session.get(WorkflowRun, run_id).status
-            == WorkflowRunStatus.SHOTS_APPROVED
+            == WorkflowRunStatus.COMPOSED
         )
     assert observed["max"] == 1
     assert observed["current"] == 0
