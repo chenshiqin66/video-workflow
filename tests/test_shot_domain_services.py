@@ -25,8 +25,11 @@ from ai_video.domain.services import (
     get_asset,
     get_or_create_first_frame_slot,
     get_or_create_generation_job,
+    get_or_create_shots,
     get_shot,
     list_shots_for_project,
+    list_storyboard_shots_capped,
+    materialize_all_shots,
     mark_shot_status,
     media_job_idempotency_key,
     set_run_stage,
@@ -313,3 +316,127 @@ def test_duplicate_first_frame_slot_is_rejected(session):
                 )
             )
             session.flush()
+
+
+def _storyboard(*shots: dict) -> dict:
+    return {"shots": list(shots)}
+
+
+def test_list_storyboard_shots_capped_renumbers_and_truncates():
+    content = _storyboard(
+        {
+            "shot_number": 5,
+            "visual_description": "第一镜画面",
+            "duration_seconds": 3,
+            "dialogue_ref": "d1",
+        },
+        {"shot_number": 5, "visual_description": "第二镜画面", "duration_seconds": 4},
+        {"shot_number": 9, "visual_description": "被截掉"},
+    )
+
+    capped = list_storyboard_shots_capped(content, limit=2)
+
+    assert capped.original_count == 3
+    assert capped.kept_count == 2
+    assert capped.truncated is True
+    assert [shot["shot_number"] for shot in capped.shots] == [1, 2]
+    assert capped.shots[0]["visual_description"] == "第一镜画面"
+    assert capped.shots[0]["dialogue_ref"] == "d1"
+    assert capped.shots[0]["duration_seconds"] == 3.0
+    assert capped.shots[1]["visual_description"] == "第二镜画面"
+    assert content["shots"][0]["shot_number"] == 5
+
+
+def test_list_storyboard_shots_capped_rejects_bad_input():
+    with pytest.raises(ValueError):
+        list_storyboard_shots_capped({"shots": []}, limit=0)
+    with pytest.raises(ValueError):
+        list_storyboard_shots_capped({"shots": "nope"}, limit=2)
+    with pytest.raises(ValueError):
+        list_storyboard_shots_capped({"shots": ["bad"]}, limit=1)
+
+    empty = list_storyboard_shots_capped({}, limit=8)
+    assert empty.shots == []
+    assert empty.original_count == 0
+    assert empty.truncated is False
+
+
+def test_materialize_all_shots_creates_missing_rows_and_reuses(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    existing = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=1,
+        visual_description="已有画面",
+        duration_seconds=1.5,
+    )
+    session.flush()
+    content = _storyboard(
+        {"shot_number": 7, "visual_description": "新的第一镜", "duration_seconds": 9},
+        {"shot_number": 7, "visual_description": "第二镜", "dialogue_ref": "line-2"},
+        {"shot_number": 3, "visual_description": "第三镜"},
+    )
+
+    first = materialize_all_shots(
+        session, project_id=project.id, content_json=content, limit=8
+    )
+    second = materialize_all_shots(
+        session, project_id=project.id, content_json=content, limit=8
+    )
+
+    shots = list_shots_for_project(session, project.id)
+    assert first.truncated is False
+    assert first.original_count == 3
+    assert first.kept_count == 3
+    assert first.shot_ids == second.shot_ids
+    assert first.shot_ids[0] == existing.id
+    assert [shot.shot_number for shot in shots] == [1, 2, 3]
+    assert shots[0].visual_description == "已有画面"
+    assert shots[0].duration_seconds == 1.5
+    assert shots[1].visual_description == "第二镜"
+    assert shots[1].dialogue_ref == "line-2"
+    assert shots[1].status == ShotStatus.PENDING
+    assert shots[2].visual_description == "第三镜"
+
+
+def test_materialize_all_shots_caps_without_writing_truncation_event(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    content = _storyboard(
+        *[
+            {"shot_number": 1, "visual_description": f"镜{index}"}
+            for index in range(1, 10)
+        ]
+    )
+
+    result = materialize_all_shots(
+        session, project_id=project.id, content_json=content, limit=8
+    )
+
+    shots = list_shots_for_project(session, project.id)
+    assert result.truncated is True
+    assert result.original_count == 9
+    assert result.kept_count == 8
+    assert [shot.shot_number for shot in shots] == list(range(1, 9))
+    assert [shot.id for shot in shots] == result.shot_ids
+    assert shots[-1].visual_description == "镜8"
+    progress = build_progress(session, project.id)
+    assert all(event.event_type != "shots_truncated" for event in progress.events)
+
+
+def test_get_or_create_shots_collapses_duplicate_numbers(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    ids = get_or_create_shots(
+        session,
+        project_id=project.id,
+        shots=[
+            {"shot_number": 2, "visual_description": "先写入"},
+            {"shot_number": 2, "visual_description": "后写入"},
+        ],
+    )
+    shots = list_shots_for_project(session, project.id)
+    assert ids[0] == ids[1]
+    assert len(shots) == 1
+    assert shots[0].visual_description == "先写入"

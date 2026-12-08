@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -532,6 +533,144 @@ def list_shots_for_project(
             .where(Shot.project_id == project_id)
             .order_by(Shot.sort_order, Shot.shot_number, Shot.id)
         )
+    )
+
+
+@dataclass(frozen=True)
+class CappedStoryboardShots:
+    """按列表顺序保留的分镜条目。shot_number 已重写为 1..N。"""
+
+    shots: list[dict[str, Any]]
+    original_count: int
+
+    @property
+    def kept_count(self) -> int:
+        return len(self.shots)
+
+    @property
+    def truncated(self) -> bool:
+        return self.original_count > self.kept_count
+
+
+@dataclass(frozen=True)
+class MaterializedShots:
+    """物化结果。截断时由调用方写 shots_truncated，本函数不写事件。"""
+
+    shot_ids: list[uuid.UUID]
+    original_count: int
+    kept_count: int
+
+    @property
+    def truncated(self) -> bool:
+        return self.original_count > self.kept_count
+
+
+def _optional_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+def _shot_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    duration = raw.get("duration_seconds")
+    return {
+        "duration_seconds": None if duration is None else float(duration),
+        "visual_description": _optional_text(raw.get("visual_description")),
+        "dialogue_ref": _optional_text(raw.get("dialogue_ref")),
+    }
+
+
+def list_storyboard_shots_capped(
+    content_json: dict[str, Any],
+    *,
+    limit: int,
+) -> CappedStoryboardShots:
+    """按数组顺序取前 limit 条，并自行分配 shot_number=1..N。
+
+    不信任 JSON 里的 shot_number，重复或乱序编号都会被丢掉。
+    """
+    if limit < 1:
+        raise ValueError(f"镜头上限必须 >= 1：{limit}")
+    raw_shots = content_json.get("shots") or []
+    if not isinstance(raw_shots, list):
+        raise ValueError("分镜 shots 必须是列表")
+    kept: list[dict[str, Any]] = []
+    for offset, raw in enumerate(raw_shots[:limit]):
+        if not isinstance(raw, dict):
+            raise ValueError(f"分镜条目必须是对象：第 {offset + 1} 条")
+        kept.append({"shot_number": offset + 1, **_shot_fields(raw)})
+    return CappedStoryboardShots(shots=kept, original_count=len(raw_shots))
+
+
+def _find_project_shot(
+    session: Session, project_id: uuid.UUID, shot_number: int
+) -> Shot | None:
+    session.flush()
+    return session.scalar(
+        select(Shot).where(
+            Shot.project_id == project_id,
+            Shot.shot_number == shot_number,
+        )
+    )
+
+
+def get_or_create_shots(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    shots: list[dict[str, Any]],
+) -> list[uuid.UUID]:
+    """按 shot_number 创建缺失镜头。已有行只复用 id，不覆盖画面字段。"""
+    ids: list[uuid.UUID] = []
+    for raw in shots:
+        if not isinstance(raw, dict):
+            raise ValueError("镜头条目必须是对象")
+        shot_number = int(raw["shot_number"])
+        if shot_number < 1:
+            raise ValueError(f"镜头序号必须从 1 开始：{shot_number}")
+        existing = _find_project_shot(session, project_id, shot_number)
+        if existing is not None:
+            ids.append(existing.id)
+            continue
+        fields = _shot_fields(raw)
+        try:
+            with session.begin_nested():
+                shot = create_shot(
+                    session,
+                    project_id=project_id,
+                    shot_number=shot_number,
+                    duration_seconds=fields["duration_seconds"],
+                    visual_description=fields["visual_description"],
+                    dialogue_ref=fields["dialogue_ref"],
+                    status=ShotStatus.PENDING,
+                )
+                session.flush()
+        except IntegrityError:
+            existing = _find_project_shot(session, project_id, shot_number)
+            if existing is None:
+                raise
+            ids.append(existing.id)
+            continue
+        ids.append(shot.id)
+    return ids
+
+
+def materialize_all_shots(
+    session: Session,
+    *,
+    project_id: uuid.UUID,
+    content_json: dict[str, Any],
+    limit: int,
+) -> MaterializedShots:
+    """截断分镜并物化 Shot 行。不写 shots_truncated，调用方按 truncated 决定。"""
+    capped = list_storyboard_shots_capped(content_json, limit=limit)
+    shot_ids = get_or_create_shots(
+        session, project_id=project_id, shots=capped.shots
+    )
+    return MaterializedShots(
+        shot_ids=shot_ids,
+        original_count=capped.original_count,
+        kept_count=capped.kept_count,
     )
 
 
