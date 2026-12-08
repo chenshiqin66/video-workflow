@@ -13,10 +13,13 @@ from ai_video.agents.mock_runtime import (
     build_creative_brief,
 )
 from ai_video.agents.runtime import run_content_step
+from ai_video.audio.concurrency import get_audio_concurrency_gate
+from ai_video.audio.runtime import get_audio_provider
 from ai_video.config import get_settings
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    AudioStatus,
     GenerationJobStatus,
     MediaType,
     ReferenceSlotStatus,
@@ -50,10 +53,13 @@ from ai_video.domain.services import (
     mark_content_chain_pending_review,
     mark_job_succeeded,
     mark_run_failed,
+    mark_shot_audio,
     mark_shot_status,
     materialize_all_shots as materialize_project_shots,
     media_job_idempotency_key,
+    resolve_shot_dialogue_text,
     set_run_stage,
+    speech_job_idempotency_key,
     supersede_pending_content,
     supersede_artifacts_from_role,
     task_id_for,
@@ -201,9 +207,12 @@ class _SliceAWorkflowNodes:
                 workflow_run_id=run_id,
                 event_type="context_loaded",
             )
-        if state.get("shot_results"):
-            return {}
-        return {"shot_results": []}
+        updates: dict[str, list] = {}
+        if not state.get("shot_results"):
+            updates["shot_results"] = []
+        if not state.get("audio_results"):
+            updates["audio_results"] = []
+        return updates
 
     def understand_brief(self, state: GraphState) -> dict:
         project_id, run_id = self._ids(state)
@@ -749,6 +758,14 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             self._cached_media_provider = cached
         return cached
 
+    def _audio_provider(self):
+        """同一图实例复用语音 Provider，避免 submit 与 poll 之间丢失进程内任务。"""
+        cached = getattr(self, "_cached_audio_provider", None)
+        if cached is None:
+            cached = get_audio_provider()
+            self._cached_audio_provider = cached
+        return cached
+
     @staticmethod
     def _media_generation(state: GraphState, kind: str) -> int:
         generations = state.get("media_generations") or {}
@@ -859,6 +876,87 @@ class WorkflowNodes(_SliceAWorkflowNodes):
     @staticmethod
     def _shot_failure(reason: str) -> dict[str, str | bool]:
         return {"shot_failed": True, "shot_failure_reason": reason}
+
+    @staticmethod
+    def _audio_failure(reason: str) -> dict[str, str | bool]:
+        return {"audio_failed": True, "audio_failure_reason": reason}
+
+    def _speech_output_path(
+        self,
+        project_id: uuid.UUID,
+        job_id: uuid.UUID,
+    ) -> Path:
+        return self.storage_root / str(project_id) / "audio" / f"{job_id}.wav"
+
+    def _maybe_join_audio(
+        self,
+        session: Session,
+        *,
+        project_id: uuid.UUID,
+        run_id: uuid.UUID,
+        shot_ids: list[str],
+    ) -> None:
+        """声音分支可能在视觉 interrupt 卡住的同一超步里先结束。
+
+        父图 join_audio 要等该超步全部任务结束才会跑；这里在持有 run
+        行锁时按物化列表看库，全部到达终态再写汇合事件。
+        """
+        if self._has_event(session, run_id, "audio_ready") or self._has_event(
+            session, run_id, "audio_partial_failed"
+        ):
+            return
+        if not shot_ids:
+            return
+        statuses: list[str] = []
+        for raw_id in shot_ids:
+            shot = get_shot(session, uuid.UUID(raw_id))
+            if shot is None or shot.project_id != project_id:
+                return
+            status = shot.audio_status
+            statuses.append(
+                status.value if isinstance(status, AudioStatus) else str(status)
+            )
+        pending = {AudioStatus.PENDING.value, AudioStatus.GENERATING.value}
+        if pending.intersection(statuses):
+            return
+        unique = set(statuses)
+        if AudioStatus.FAILED.value in unique:
+            event_type = "audio_partial_failed"
+        elif unique <= {AudioStatus.READY.value, AudioStatus.SKIPPED.value}:
+            event_type = "audio_ready"
+        else:
+            return
+        append_event(
+            session,
+            project_id=project_id,
+            workflow_run_id=run_id,
+            event_type=event_type,
+            payload_json={"shot_ids": shot_ids},
+        )
+
+    def _load_dialogue_text(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+        shot: Shot,
+    ) -> str | None:
+        raw_id = state.get("dialogue_artifact_id")
+        if not raw_id:
+            return None
+        artifact = get_artifact(session, uuid.UUID(raw_id))
+        if (
+            artifact is None
+            or artifact.project_id != project_id
+            or artifact.artifact_type != ArtifactType.DIALOGUE
+            or artifact.status == ArtifactStatus.SUPERSEDED
+        ):
+            return None
+        return resolve_shot_dialogue_text(
+            artifact.content_json,
+            dialogue_ref=shot.dialogue_ref,
+            shot_number=shot.shot_number,
+        )
 
     def _require_shot(
         self,
@@ -1505,6 +1603,232 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             shot_id = str(shot.id)
         return {"shot_results": [{"shot_id": shot_id, "status": "failed"}]}
 
+    def resolve_dialogue_text(self, state: GraphState) -> dict[str, str | bool]:
+        """无对白则 skipped 并结束 TTS；有文本则写入 dialogue_text。不改 Shot.status。"""
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            shot = self._require_shot(session, state, project_id)
+            text = self._load_dialogue_text(session, state, project_id, shot)
+            if not text:
+                mark_shot_audio(session, shot, AudioStatus.SKIPPED)
+                append_event(
+                    session,
+                    project_id=project_id,
+                    workflow_run_id=run_id,
+                    event_type="audio_skipped",
+                    payload_json={"shot_id": str(shot.id)},
+                )
+                return {"dialogue_text": "", "audio_failed": False}
+            mark_shot_audio(session, shot, AudioStatus.GENERATING)
+            return {
+                "dialogue_text": text,
+                "audio_failed": False,
+            }
+
+    def submit_speech_job(self, state: GraphState) -> dict[str, str | bool]:
+        project_id, run_id = self._ids(state)
+        generation = int(state.get("audio_generation") or 0)
+        text = (state.get("dialogue_text") or "").strip()
+        if not text:
+            return self._audio_failure("缺少对白文本")
+
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            shot = self._require_shot(session, state, project_id)
+            idempotency_key = speech_job_idempotency_key(
+                run_id, shot.shot_number, generation
+            )
+            job, created = get_or_create_generation_job(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                job_type="speech",
+                idempotency_key=idempotency_key,
+                provider=get_settings().audio_mode,
+            )
+            if not job.request_summary:
+                job.request_summary = text
+            if job.status != GenerationJobStatus.SUCCEEDED:
+                mark_shot_audio(session, shot, AudioStatus.GENERATING)
+            job_id = job.id
+            provider_task_id = job.provider_task_id
+            job_status = job.status
+            submit_text = job.request_summary or text
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type=(
+                    "speech_job_submitted" if created else "speech_job_reused"
+                ),
+                payload_json={
+                    "job_id": str(job_id),
+                    "generation": generation,
+                },
+            )
+
+        if job_status == GenerationJobStatus.FAILED:
+            return self._audio_failure(f"speech 任务已失败：{job_id}")
+        if job_status != GenerationJobStatus.SUCCEEDED and not provider_task_id:
+            output_path = self._speech_output_path(project_id, job_id)
+            provider = self._audio_provider()
+            try:
+                with get_audio_concurrency_gate():
+                    task_id = provider.submit_speech(
+                        text=submit_text,
+                        output_path=output_path,
+                    )
+            except Exception as exc:
+                reason = str(exc) or exc.__class__.__name__
+                with self.session_factory() as session, session.begin():
+                    stored = session.get(GenerationJob, job_id)
+                    if (
+                        stored is not None
+                        and stored.status != GenerationJobStatus.SUCCEEDED
+                    ):
+                        stored.status = GenerationJobStatus.FAILED
+                        stored.error_message = reason
+                return self._audio_failure(reason)
+            with self.session_factory() as session, session.begin():
+                stored = session.get(GenerationJob, job_id)
+                if stored is None:
+                    raise ValueError(f"语音任务不存在：{job_id}")
+                if stored.provider_task_id is None:
+                    stored.provider_task_id = task_id
+        return {"speech_job_id": str(job_id), "audio_failed": False}
+
+    def await_speech_job(self, state: GraphState) -> dict[str, str | bool]:
+        project_id, run_id = self._ids(state)
+        raw_job_id = state.get("speech_job_id")
+        if not raw_job_id:
+            return self._audio_failure("缺少 speech_job_id")
+        job_id = uuid.UUID(raw_job_id)
+
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            job = self._require_job(
+                session.get(GenerationJob, job_id),
+                project_id=project_id,
+                run_id=run_id,
+                job_type="speech",
+            )
+            if job.status == GenerationJobStatus.SUCCEEDED:
+                asset = self._ensure_asset_for_succeeded_job(
+                    session,
+                    state,
+                    project_id,
+                    job,
+                    media_type=MediaType.AUDIO,
+                    mime_type="audio/wav",
+                )
+                shot = self._require_shot(session, state, project_id)
+                mark_shot_audio(
+                    session,
+                    shot,
+                    AudioStatus.READY,
+                    audio_asset_id=asset.id,
+                )
+                return {"audio_asset_id": str(asset.id), "audio_failed": False}
+            if job.status == GenerationJobStatus.FAILED:
+                return self._audio_failure(f"speech 任务已失败：{job_id}")
+            provider_task_id = job.provider_task_id
+
+        if not provider_task_id:
+            return self._audio_failure(f"speech 任务尚未提交：{job_id}")
+
+        poll_status = self._audio_provider().poll(
+            provider_task_id=provider_task_id
+        )
+        if poll_status == "failed":
+            with self.session_factory() as session, session.begin():
+                self._load_context(session, project_id, run_id)
+                job = self._require_job(
+                    session.get(GenerationJob, job_id),
+                    project_id=project_id,
+                    run_id=run_id,
+                    job_type="speech",
+                )
+                job.status = GenerationJobStatus.FAILED
+                job.error_message = "语音服务返回失败"
+            return self._audio_failure(f"speech 生成失败：{job_id}")
+        if poll_status != "succeeded":
+            return self._audio_failure(f"speech 任务未完成：{poll_status}")
+
+        result_uri = str(self._speech_output_path(project_id, job_id))
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            job = self._require_job(
+                session.get(GenerationJob, job_id),
+                project_id=project_id,
+                run_id=run_id,
+                job_type="speech",
+            )
+            if job.status != GenerationJobStatus.SUCCEEDED:
+                mark_job_succeeded(session, job, result_uri)
+            asset = self._ensure_asset_for_succeeded_job(
+                session,
+                state,
+                project_id,
+                job,
+                media_type=MediaType.AUDIO,
+                mime_type="audio/wav",
+            )
+            shot = self._require_shot(session, state, project_id)
+            mark_shot_audio(
+                session,
+                shot,
+                AudioStatus.READY,
+                audio_asset_id=asset.id,
+            )
+            return {"audio_asset_id": str(asset.id), "audio_failed": False}
+
+    def fail_audio_branch(
+        self, state: GraphState
+    ) -> dict[str, list[dict[str, str]]]:
+        project_id, run_id = self._ids(state)
+        reason = state.get("audio_failure_reason") or "镜头语音失败"
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            shot = self._require_shot(session, state, project_id)
+            mark_shot_audio(session, shot, AudioStatus.FAILED)
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="audio_failed",
+                payload_json={"shot_id": str(shot.id), "reason": reason},
+            )
+            self._maybe_join_audio(
+                session,
+                project_id=project_id,
+                run_id=run_id,
+                shot_ids=[str(item) for item in (state.get("shot_ids") or [])],
+            )
+            shot_id = str(shot.id)
+        return {"audio_results": [{"shot_id": shot_id, "status": "failed"}]}
+
+    def audio_branch_done(
+        self, state: GraphState
+    ) -> dict[str, list[dict[str, str]]]:
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            shot = self._require_shot(session, state, project_id)
+            status = (
+                "skipped"
+                if shot.audio_status == AudioStatus.SKIPPED
+                else "ready"
+            )
+            self._maybe_join_audio(
+                session,
+                project_id=project_id,
+                run_id=run_id,
+                shot_ids=[str(item) for item in (state.get("shot_ids") or [])],
+            )
+            shot_id = str(shot.id)
+        return {"audio_results": [{"shot_id": shot_id, "status": status}]}
+
     def join_shots(self, state: GraphState) -> dict:
         project_id, run_id = self._ids(state)
         results = list(state.get("shot_results") or [])
@@ -1574,5 +1898,41 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 workflow_run_id=run_id,
                 event_type=event_type,
                 payload_json={"shot_results": results},
+            )
+        return {}
+
+    def join_audio(self, state: GraphState) -> dict:
+        """只写声音汇合事件，不改 Run 视觉终态。"""
+        project_id, run_id = self._ids(state)
+        results = list(state.get("audio_results") or [])
+        shot_ids = [str(item) for item in (state.get("shot_ids") or [])]
+        by_id: dict[str, str] = {}
+        for item in results:
+            by_id[str(item["shot_id"])] = str(item["status"])
+        with self.session_factory() as session, session.begin():
+            self._load_context(session, project_id, run_id)
+            if self._has_event(session, run_id, "audio_ready") or self._has_event(
+                session, run_id, "audio_partial_failed"
+            ):
+                return {}
+            if not shot_ids or set(by_id) != set(shot_ids):
+                return {}
+            statuses = set(by_id.values())
+            if statuses <= {"ready", "skipped"}:
+                event_type = "audio_ready"
+            elif "failed" in statuses and statuses <= {
+                "ready",
+                "skipped",
+                "failed",
+            }:
+                event_type = "audio_partial_failed"
+            else:
+                return {}
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type=event_type,
+                payload_json={"audio_results": results},
             )
         return {}
