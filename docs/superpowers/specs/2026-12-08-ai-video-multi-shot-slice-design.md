@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 D：多镜并行与限流设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-multi-shot-slice.md`  
+> **状态：** 已实现/待合并；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-multi-shot-slice.md`  
 > **前置：** 切片 A（骨架）、切片 B（内容链）、切片 C（单镜媒体闭环，终态曾为 `shot_approved`）  
 > **依据：** 需求说明书 Phase 4 主体；切片 C spec  
 > **Superpowers：** brainstorming → design（本文件）→ writing-plans → 实现
@@ -208,12 +208,18 @@ MAX_SHOTS_PER_PROJECT=8
 
 ### 7.2 DoD
 
-- [ ] 主图 fan-out 多镜媒体 + 汇合；成功终态 `shots_approved`  
-- [ ] 单镜失败隔离 + `partial_failed` + failed 镜 retry  
-- [ ] `MEDIA_MAX_CONCURRENCY` / `MAX_SHOTS_PER_PROJECT` 配置生效；默认 mock  
-- [ ] `shot-reviews` 必填 `shot_id`；关口分流正确  
-- [ ] 上述测试绿；README / `.env.example` 更新  
-- [ ] 本 spec 审阅通过并产出 plan（含多 interrupt resume 核验结论）  
+- [x] 主图 fan-out 多镜媒体 + 汇合；成功终态 `shots_approved`  
+- [x] 单镜失败隔离 + `partial_failed` + failed 镜 retry  
+- [x] `MEDIA_MAX_CONCURRENCY` / `MAX_SHOTS_PER_PROJECT` 配置生效；默认 mock  
+- [x] `shot-reviews` 必填 `shot_id`；关口分流正确  
+- [x] 上述测试绿；README / `.env.example` 更新  
+- [x] 本 spec 审阅通过并产出 plan（含多 interrupt resume 核验结论）  
+
+### 7.3 验收说明（2026-12-08）
+
+- `pytest tests -q --basetemp tests/.tmp-pytest`：125 passed，1 skipped（`@pytest.mark.media` 默认跳过）。
+- 主图没有 `materialize_shot_1` / `mark_shot_approved`。全部镜头 `approved` 时，`join_shots` 把 Run/Project 写成 `shots_approved`。
+- 单镜通过仍写事件 `shot_approved`，这是该镜里程碑，不是项目成功终态。枚举值保留，用来兼容旧数据。  
 
 ## 8. 与前后切片关系
 

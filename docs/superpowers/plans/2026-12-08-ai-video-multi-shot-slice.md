@@ -238,10 +238,10 @@ git commit -m "feat: 对齐多镜集成测试与 README"
 
 ### 任务 7：DoD 扫尾
 
-- [ ] 全量测试绿  
-- [ ] 主路径无 `shot_approved` 终态写入；成功为 `shots_approved`  
-- [ ] 更新本 spec DoD 勾选与状态「已实现/待合并」  
-- [ ] 提交：`docs: 完成切片 D DoD 验收说明`
+- [x] 全量测试绿  
+- [x] 主路径无 `shot_approved` 终态写入；成功为 `shots_approved`  
+- [x] 更新本 spec DoD 勾选与状态「已实现/待合并」  
+- [x] 提交：`docs: 完成切片 D DoD 验收说明`
 
 ---
 

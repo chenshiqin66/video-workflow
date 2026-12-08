@@ -2,6 +2,7 @@
 
 > **日期：** 2026-12-08  
 > **状态：** 已实现/待合并；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-shot-media-slice.md`  
+> **切片 D 已取代成功终态：** 主路径不再以 `shot_approved` 结束。单镜通过只写事件 `shot_approved`；项目与 Run 的成功终态是 `shots_approved`（只有 1 镜时也一样）。下文保留切片 C 当时的设计。  
 > **前置：** 切片 A（骨架）、切片 B（内容创作至 `content_approved`）  
 > **依据：** 需求说明书；切片 A/B specs  
 > **Superpowers：** brainstorming → design（本文件）→ writing-plans → 实现
@@ -190,7 +191,7 @@ POST /api/v1/projects/{project_id}/shot-reviews
 ## 8. 与前后切片关系
 
 - 接在 B 的 `content_approved` 路径之后（approve 后继续，而非停住）  
-- 切片 D：多镜并行与限流  
+- 切片 D：多镜并行与限流；已取代本节的成功终态，对外统一为 `shots_approved`  
 - 其后：声音、FFmpeg、前端  
 
 ## 9. 自检纪要
