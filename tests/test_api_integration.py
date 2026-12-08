@@ -56,6 +56,28 @@ def test_happy_path_review_and_complete():
         assert artifacts.status_code == 200
         assert len(artifacts.json()) >= 2
 
+        events_response = client.get(f"/api/v1/projects/{project_id}/events")
+        assert events_response.status_code == 200
+        events = events_response.json()
+        assert isinstance(events, list)
+        assert events
+        assert all(
+            set(event) == {
+                "id",
+                "project_id",
+                "workflow_run_id",
+                "event_type",
+                "payload_json",
+                "created_at",
+            }
+            for event in events
+        )
+        assert all(event["project_id"] == project_id for event in events)
+        assert all(event["workflow_run_id"] == run.json()["id"] for event in events)
+        assert {"run_started", "content_approved", "completed"} <= {
+            event["event_type"] for event in events
+        }
+
 
 def test_duplicate_run_returns_409():
     app = create_app()
