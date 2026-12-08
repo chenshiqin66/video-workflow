@@ -113,7 +113,8 @@ button:disabled {
   align-items: flex-end;
 }
 
-.shot-row video {
+.shot-row video,
+.panel video {
   width: 100%;
   max-width: 640px;
   background: #111;

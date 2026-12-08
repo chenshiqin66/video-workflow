@@ -24,6 +24,10 @@ export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError;
 }
 
+export function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
 export function formatDetail(detail: unknown): string {
   if (detail == null) {
     return "请求失败";
@@ -77,7 +81,10 @@ export async function jsonFetch<T>(
         ...init?.headers,
       },
     });
-  } catch {
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
     throw new ApiError(0, "网络错误", "网络错误");
   }
 
@@ -127,8 +134,29 @@ export function startRun(projectId: string): Promise<WorkflowRunRead> {
   });
 }
 
-export function getProgress(projectId: string): Promise<ProgressRead> {
-  return jsonFetch<ProgressRead>(`/projects/${projectId}/progress`);
+export function getProgress(
+  projectId: string,
+  signal?: AbortSignal
+): Promise<ProgressRead> {
+  return jsonFetch<ProgressRead>(`/projects/${projectId}/progress`, { signal });
+}
+
+export function postCompose(projectId: string): Promise<unknown> {
+  return jsonFetch(`/projects/${projectId}/compose`, {
+    method: "POST",
+  });
+}
+
+export function postShotRetry(shotId: string): Promise<unknown> {
+  return jsonFetch(`/shots/${shotId}/retry`, {
+    method: "POST",
+  });
+}
+
+export function postAudioRetry(shotId: string): Promise<unknown> {
+  return jsonFetch(`/shots/${shotId}/audio-retry`, {
+    method: "POST",
+  });
 }
 
 export function postReview(

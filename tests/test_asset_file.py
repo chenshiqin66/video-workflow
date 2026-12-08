@@ -51,6 +51,18 @@ def test_resolve_parent_escape_returns_none(tmp_path):
     assert resolve_asset_file_path(str(root), "../outside.mp4") is None
 
 
+def test_resolve_cwd_relative_uri_prefixed_with_root(tmp_path, monkeypatch):
+    from ai_video.domain.services import resolve_asset_file_path
+
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    clip = storage / "clip.mp4"
+    clip.write_bytes(CLIP_BYTES)
+    monkeypatch.chdir(tmp_path)
+    resolved = resolve_asset_file_path("storage", "storage/clip.mp4")
+    assert resolved == clip.resolve()
+
+
 def test_get_asset_file_returns_bytes(tmp_path, monkeypatch):
     (tmp_path / "clip.mp4").write_bytes(CLIP_BYTES)
     _point_storage(monkeypatch, tmp_path)

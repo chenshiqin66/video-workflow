@@ -70,6 +70,29 @@ python -m venv .venv
 docker compose -f infra/docker/docker-compose.yml down
 ```
 
+## 前端工作台
+
+先启动 PostgreSQL 与 API（见上文「本地运行」），再启动前端开发服务器：
+
+```bash
+cd apps/web
+npm install
+npm run dev
+```
+
+浏览器打开 Vite 开发地址（默认 `http://127.0.0.1:5173`）。开发时 Vite 把 `/api` 转到 FastAPI。
+
+生产构建：
+
+```bash
+cd apps/web
+npm run build
+```
+
+构建完成后只需启动 API。存在 `apps/web/dist` 时由 FastAPI 托管静态文件，浏览器直接打开 API 源（默认 `http://127.0.0.1:8000`）。
+
+本切片无登录。素材文件 URL 带 UUID，猜到即可读取。
+
 ## 内容模型配置
 
 - `CONTENT_LLM_MODE=mock`：默认模式，使用确定性的本地内容 fixture，

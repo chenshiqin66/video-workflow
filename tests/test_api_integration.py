@@ -100,6 +100,13 @@ def _approve_content(client: TestClient, project_id: str) -> None:
     assert review.status_code == 200
 
 
+def _assert_awaiting_review_previews(progress: dict) -> None:
+    for shot in progress["shots"]:
+        if shot["status"] != "awaiting_review":
+            continue
+        assert shot["preview_video_asset_id"]
+
+
 def _run_to_shot_review(client: TestClient, label: str) -> str:
     project_id = _run_to_content_review(client, label)
     _approve_content(client, project_id)
@@ -107,6 +114,7 @@ def _run_to_shot_review(client: TestClient, label: str) -> str:
     assert waiting["status"] == "awaiting_shot_review"
     assert waiting["current_stage"] == "await_shot_review"
     assert waiting["workflow_run"]["status"] == "awaiting_shot_review"
+    _assert_awaiting_review_previews(waiting)
     return project_id
 
 
@@ -143,6 +151,10 @@ def _assert_media_bundle(client: TestClient, progress: dict) -> None:
     composition = client.get(f"/api/v1/assets/{progress['composition_asset_id']}")
     assert composition.status_code == 200
     assert composition.json()["media_type"] == "composition"
+    composition_file = client.get(
+        f"/api/v1/assets/{progress['composition_asset_id']}/file"
+    )
+    assert composition_file.status_code == 200
     image_keys = _idempotency_keys(progress, "image")
     video_keys = _idempotency_keys(progress, "video")
     for shot in shots:
@@ -241,6 +253,7 @@ def test_happy_path_reaches_shots_approved():
         assert {shot["status"] for shot in waiting["shots"]} == {
             "awaiting_review"
         }
+        _assert_awaiting_review_previews(waiting)
         assert _idempotency_keys(waiting, "image") == _media_keys(
             run_id, "image"
         )
@@ -262,6 +275,10 @@ def test_happy_path_reaches_shots_approved():
         completed_body = _progress(client, project_id)
         _assert_media_bundle(client, completed_body)
         _assert_audio_bundle(client, completed_body)
+        composed_file = client.get(
+            f"/api/v1/assets/{completed_body['composition_asset_id']}/file"
+        )
+        assert composed_file.status_code == 200
         assert _generation_job_count() > jobs_before
         assert _idempotency_keys(completed_body, "image") == _media_keys(
             run_id, "image"

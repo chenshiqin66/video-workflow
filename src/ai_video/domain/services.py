@@ -1241,18 +1241,24 @@ def get_asset(session: Session, asset_id: uuid.UUID) -> Asset | None:
 
 
 def resolve_asset_file_path(storage_root: str, storage_uri: str) -> Path | None:
+    """把素材 URI 解析成 STORAGE_ROOT 内的真实文件。
+
+    写入侧常存 `str(output_path)`：可能是绝对路径，也可能是相对
+    cwd 的 `storage/...`。后者不能再拼一次 root，否则会翻倍 404。
+    """
     root = Path(storage_root).resolve()
     raw = Path(storage_uri)
-    candidate = raw if raw.is_absolute() else root / raw
-    try:
-        resolved = candidate.resolve()
-    except OSError:
-        return None
-    if not resolved.is_relative_to(root):
-        return None
-    if not resolved.is_file():
-        return None
-    return resolved
+    candidates = [raw] if raw.is_absolute() else [root / raw, raw]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
 
 
 def bind_slot_asset(

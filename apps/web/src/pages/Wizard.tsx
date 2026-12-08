@@ -5,14 +5,19 @@ import {
   assetFileUrl,
   getProgress,
   getProject,
+  isAbortError,
   isApiError,
+  postAudioRetry,
+  postCompose,
   postReview,
+  postShotRetry,
   postShotReview,
 } from "../api";
 import {
   canSubmitReject,
   panelFor,
   shouldKeepPolling,
+  shouldShowComposeButton,
 } from "../stage";
 import type { ArtifactRead, ProgressRead, ProjectRead, ShotRead } from "../types";
 
@@ -80,9 +85,12 @@ export function Wizard() {
     let cancelled = false;
     let stopped = false;
     let intervalId: ReturnType<typeof setInterval> | undefined;
+    let abortController: AbortController | null = null;
 
     const stopPolling = () => {
       stopped = true;
+      abortController?.abort();
+      abortController = null;
       if (intervalId !== undefined) {
         clearInterval(intervalId);
         intervalId = undefined;
@@ -93,9 +101,12 @@ export function Wizard() {
       if (stopped || document.visibilityState !== "visible") {
         return;
       }
+      abortController?.abort();
+      abortController = new AbortController();
+      const signal = abortController.signal;
       try {
-        const data = await getProgress(projectId);
-        if (cancelled) {
+        const data = await getProgress(projectId, signal);
+        if (cancelled || signal.aborted) {
           return;
         }
         setProgress(data);
@@ -104,7 +115,7 @@ export function Wizard() {
           stopPolling();
         }
       } catch (error) {
-        if (cancelled) {
+        if (cancelled || signal.aborted || isAbortError(error)) {
           return;
         }
         if (isMissingProject(error)) {
@@ -169,6 +180,71 @@ export function Wizard() {
       setContentRedoFrom("");
       const data = await getProgress(projectId);
       setProgress(data);
+    } catch (error) {
+      setActionError(actionMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshProgress() {
+    if (!projectId) {
+      return;
+    }
+    const data = await getProgress(projectId);
+    setProgress(data);
+  }
+
+  async function handleCompose() {
+    if (!projectId || busy || !progress) {
+      return;
+    }
+    if (
+      !shouldShowComposeButton({
+        status: progress.status,
+        audioStatuses: shots.map((shot) => shot.audio_status),
+        compositionStatus: progress.composition_status,
+      })
+    ) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await postCompose(projectId);
+      await refreshProgress();
+    } catch (error) {
+      setActionError(actionMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAudioRetry(shot: ShotRead) {
+    if (!projectId || busy) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await postAudioRetry(shot.id);
+      await refreshProgress();
+    } catch (error) {
+      setActionError(actionMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleShotRetry(shot: ShotRead) {
+    if (!projectId || busy) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await postShotRetry(shot.id);
+      await refreshProgress();
     } catch (error) {
       setActionError(actionMessage(error));
     } finally {
@@ -261,11 +337,23 @@ export function Wizard() {
           />
         ) : null}
         {progress && panel === "audio_or_compose" ? (
-          <p>正在等待声音完成。成片合成需在声音就绪后由人工触发，当前不会自动合成。</p>
+          <AudioOrComposePanel
+            progress={progress}
+            shots={shots}
+            busy={busy}
+            onAudioRetry={(shot) => void handleAudioRetry(shot)}
+            onCompose={() => void handleCompose()}
+          />
         ) : null}
-        {progress && panel === "composed" ? <p>成片已完成。</p> : null}
+        {progress && panel === "composed" ? (
+          <ComposedPanel assetId={progress.composition_asset_id} />
+        ) : null}
         {progress && panel === "partial_failed" ? (
-          <p>部分镜头失败，当前不能成片，也不能新开运行。</p>
+          <PartialFailedPanel
+            shots={shots}
+            busy={busy}
+            onRetry={(shot) => void handleShotRetry(shot)}
+          />
         ) : null}
         {progress && panel === "failed" ? (
           <p>{progress.workflow_run?.last_error || "运行失败"}</p>
@@ -459,6 +547,104 @@ function ShotReviewPanel({
           </article>
         );
       })}
+    </section>
+  );
+}
+
+function AudioOrComposePanel({
+  progress,
+  shots,
+  busy,
+  onAudioRetry,
+  onCompose,
+}: {
+  progress: ProgressRead;
+  shots: ShotRead[];
+  busy: boolean;
+  onAudioRetry: (shot: ShotRead) => void;
+  onCompose: () => void;
+}) {
+  const failedAudio = shots.filter((shot) => shot.audio_status === "failed");
+  const showCompose = shouldShowComposeButton({
+    status: progress.status,
+    audioStatuses: shots.map((shot) => shot.audio_status),
+    compositionStatus: progress.composition_status,
+  });
+  return (
+    <section className="stack">
+      <h2>声音与成片</h2>
+      {progress.composition_status === "failed" ? (
+        <p className="banner banner-error">成片合成失败，可以再次合成。</p>
+      ) : null}
+      {failedAudio.length > 0 ? (
+        <ul>
+          {failedAudio.map((shot) => (
+            <li key={shot.id} className="actions">
+              <span>镜头 {shot.shot_number} 声音失败</span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onAudioRetry(shot)}
+              >
+                重试声音
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {showCompose ? (
+        <div className="actions">
+          <button type="button" disabled={busy} onClick={onCompose}>
+            合成成片
+          </button>
+        </div>
+      ) : (
+        <p>
+          正在等待声音完成。成片合成需在声音就绪后由人工触发，当前不会自动合成。
+        </p>
+      )}
+    </section>
+  );
+}
+
+function PartialFailedPanel({
+  shots,
+  busy,
+  onRetry,
+}: {
+  shots: ShotRead[];
+  busy: boolean;
+  onRetry: (shot: ShotRead) => void;
+}) {
+  const failed = shots.filter((shot) => shot.status === "failed");
+  return (
+    <section className="stack">
+      <h2>部分镜头失败</h2>
+      <p>部分镜头失败，当前不能成片，也不能新开运行。</p>
+      {failed.map((shot) => (
+        <article key={shot.id} className="card">
+          <h3>镜头 {shot.shot_number}</h3>
+          <div className="actions">
+            <button type="button" disabled={busy} onClick={() => onRetry(shot)}>
+              重试镜头
+            </button>
+          </div>
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function ComposedPanel({ assetId }: { assetId: string | null }) {
+  return (
+    <section className="stack">
+      <h2>成片</h2>
+      <PreviewVideo assetId={assetId} />
+      {assetId ? (
+        <a href={assetFileUrl(assetId, true)}>下载成片</a>
+      ) : (
+        <p className="muted">暂无成片文件</p>
+      )}
     </section>
   );
 }
