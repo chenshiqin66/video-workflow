@@ -34,3 +34,13 @@
 - `redo_from=story` 只重建 story 及下游；brief/research 保留且最终获批。
 - 节点重放不新增 Artifact 或创建事件。
 - 保留工作区中既有的 `task-1-report.md` 修改，未纳入本任务提交。
+
+## Medium Finding 修复补充
+
+- 为 `Artifact.created_by_task_id` 增加数据库唯一约束；SQLite 与 PostgreSQL 均允许多行 `NULL`。
+- `create_artifact` 在 SAVEPOINT 内写入；若并发写入触发 `IntegrityError`，按 `project_id + task_id` 回查并返回先写成功的 Artifact，不污染调用方事务。
+- `init_db` 在 PostgreSQL 上执行同名 `CREATE UNIQUE INDEX IF NOT EXISTS`，补齐 `create_all` 无法修改既有表的问题。
+- 新增顺序双写竞争模拟，验证同一 task id 最终只保留并复用首次写入。
+- fresh schema 定向验证：`tests/test_domain_services.py` 9 passed；模型、领域服务与工作流回归 15 passed。
+- 完整套件结果为 48 passed、4 failed；失败均为既有 API 审核路由仍查找已移除的 `CONTENT_BUNDLE`，不属于本次唯一约束改动。
+- 本机历史测试库存在重复的非空 task id，唯一索引会明确拒绝创建；旧 PostgreSQL 库升级前需先清理此类重复数据。`NULL` 数据无需处理。

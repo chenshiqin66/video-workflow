@@ -260,6 +260,40 @@ def test_task_id_and_artifact_lookup_by_task_id(session):
     )
 
 
+def test_create_artifact_reuses_winner_after_duplicate_task_id(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    task_id = task_id_for("dialogue", uuid.uuid4(), 0)
+
+    winner = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.DIALOGUE,
+        title="首次写入",
+        content_json={"version": 1},
+        schema_version="1",
+        created_by_task_id=task_id,
+    )
+    reused = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.DIALOGUE,
+        title="竞争写入",
+        content_json={"version": 2},
+        schema_version="1",
+        created_by_task_id=task_id,
+    )
+
+    matching = [
+        item
+        for item in list_artifacts(session, project.id)
+        if item.created_by_task_id == task_id
+    ]
+    assert reused == winner
+    assert matching == [winner]
+    assert winner.content_json == {"version": 1}
+
+
 def test_stage_event_and_progress(session):
     project = create_project(session, title="t", source_prompt="p")
     session.flush()

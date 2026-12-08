@@ -224,7 +224,22 @@ def create_artifact(
         schema_version=schema_version,
         created_by_task_id=created_by_task_id,
     )
-    session.add(artifact)
+    try:
+        # SAVEPOINT 只回滚竞争中失败的 INSERT，避免使调用方的整个事务失效。
+        with session.begin_nested():
+            session.add(artifact)
+            session.flush()
+    except IntegrityError:
+        if created_by_task_id is None:
+            raise
+        existing = get_artifact_by_task_id(
+            session,
+            project_id,
+            created_by_task_id,
+        )
+        if existing is None:
+            raise
+        return existing
     return artifact
 
 
