@@ -52,6 +52,13 @@ def ensure_schema(engine: Engine | None = None) -> None:
                 "ON reference_slots (shot_id, slot_type)"
             )
         )
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "uq_shots_project_id_shot_number "
+                "ON shots (project_id, shot_number)"
+            )
+        )
         # create_all 不会放宽已有 varchar；awaiting_shot_review 长度为 20。
         connection.execute(
             text("ALTER TABLE projects ALTER COLUMN status TYPE VARCHAR(32)")

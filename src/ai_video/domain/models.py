@@ -180,6 +180,13 @@ class ReviewDecision(Base):
 
 class Shot(Base):
     __tablename__ = "shots"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "shot_number",
+            name="uq_shots_project_id_shot_number",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     project_id: Mapped[uuid.UUID] = mapped_column(

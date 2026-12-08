@@ -47,6 +47,8 @@ ACTIVE_RUN_STATUSES = (
 TERMINAL_RUN_STATUSES = (
     WorkflowRunStatus.CONTENT_APPROVED,
     WorkflowRunStatus.SHOT_APPROVED,
+    WorkflowRunStatus.SHOTS_APPROVED,
+    WorkflowRunStatus.PARTIAL_FAILED,
     WorkflowRunStatus.READY_FOR_COMPOSE,
     WorkflowRunStatus.FAILED,
 )
@@ -416,12 +418,15 @@ def create_review(
 
 def media_job_idempotency_key(
     workflow_run_id: uuid.UUID,
+    shot_number: int,
     kind: Literal["image", "video"],
     generation: int,
 ) -> str:
     if kind not in ("image", "video"):
         raise ValueError(f"媒体任务类型必须是 image 或 video：{kind}")
-    return f"{workflow_run_id}:shot1:{kind}:gen{generation}"
+    if shot_number < 1:
+        raise ValueError(f"镜头序号必须从 1 开始：{shot_number}")
+    return f"{workflow_run_id}:shot{shot_number}:{kind}:gen{generation}"
 
 
 def get_or_create_generation_job(

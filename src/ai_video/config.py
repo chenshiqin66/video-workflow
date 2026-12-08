@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     content_llm_base_url: str = "https://api.openai.com/v1"
     content_llm_model: str = "gpt-4o-mini"
     media_mode: Literal["mock", "real"] = "mock"
+    media_max_concurrency: int = 2
+    max_shots_per_project: int = 8
     image_api_key: str = ""
     image_api_base_url: str = ""
     image_api_model: str = ""

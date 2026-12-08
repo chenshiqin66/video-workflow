@@ -168,6 +168,7 @@ class AssetRead(OrmSchema):
 
 
 class ShotReviewCreate(BaseModel):
+    shot_id: uuid.UUID
     decision: ReviewDecisionType
     comment: str | None = None
     redo_from: str | None = None

@@ -200,7 +200,11 @@ def test_happy_path_reaches_shot_approved():
 
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": "镜头通过"},
+            json={
+                "decision": "approve",
+                "comment": "镜头通过",
+                "shot_id": waiting["shots"][0]["id"],
+            },
         )
         assert approved.status_code == 200
 
@@ -525,7 +529,11 @@ def test_shot_review_on_content_gate_conflicts():
         project_id = _run_to_content_review(client, "ShotOnContent")
         response = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": None},
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": str(uuid.uuid4()),
+            },
         )
         assert response.status_code == 409
         progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
@@ -549,9 +557,10 @@ def test_shot_review_validation_returns_422():
     app = create_app()
     with TestClient(app) as client:
         project_id = _run_to_content_review(client, "ShotReview422")
+        shot_id = str(uuid.uuid4())
         missing = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "reject", "comment": "重做"},
+            json={"decision": "reject", "comment": "重做", "shot_id": shot_id},
         )
         invalid = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
@@ -559,10 +568,16 @@ def test_shot_review_validation_returns_422():
                 "decision": "reject",
                 "comment": "重做",
                 "redo_from": "storyboard",
+                "shot_id": shot_id,
             },
+        )
+        missing_shot = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": None},
         )
         assert missing.status_code == 422
         assert invalid.status_code == 422
+        assert missing_shot.status_code == 422
         progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
         assert progress["status"] == "awaiting_review"
 
@@ -643,7 +658,11 @@ def test_shot_asset_reads_and_shot_review_approve():
 
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": "镜头通过"},
+            json={
+                "decision": "approve",
+                "comment": "镜头通过",
+                "shot_id": shot_id,
+            },
         )
         assert approved.status_code == 200
         assert approved.json()["decision"] == "approve"
@@ -696,6 +715,7 @@ def test_reject_video_keeps_first_frame_then_approves():
                 "decision": "reject",
                 "comment": "改镜头",
                 "redo_from": "video",
+                "shot_id": shot_id,
             },
         )
         assert rejected.status_code == 200
@@ -719,7 +739,11 @@ def test_reject_video_keeps_first_frame_then_approves():
 
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": None},
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": shot_id,
+            },
         )
         assert approved.status_code == 200
         completed = _progress(client, project_id)
@@ -755,6 +779,7 @@ def test_reject_first_frame_regenerates_image_and_video_then_approves():
                 "decision": "reject",
                 "comment": "重画首帧",
                 "redo_from": "first_frame",
+                "shot_id": shot_id,
             },
         )
         assert rejected.status_code == 200
@@ -787,7 +812,11 @@ def test_reject_first_frame_regenerates_image_and_video_then_approves():
 
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": None},
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": shot_id,
+            },
         )
         assert approved.status_code == 200
         completed = _progress(client, project_id)
@@ -828,7 +857,11 @@ def test_restart_resumes_shot_review_with_new_app():
 
         review = second_client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": None},
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": shot_id,
+            },
         )
         assert review.status_code == 200
 
@@ -913,9 +946,14 @@ def test_real_media_reaches_shot_approved():
     app = create_app()
     with TestClient(app) as client:
         project_id = _run_to_shot_review(client, "RealMedia")
+        shot_id = _progress(client, project_id)["shots"][0]["id"]
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
-            json={"decision": "approve", "comment": None},
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": shot_id,
+            },
         )
         assert approved.status_code == 200
         _assert_media_bundle(client, _progress(client, project_id))

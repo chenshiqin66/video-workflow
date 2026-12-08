@@ -11,9 +11,10 @@ from ai_video.domain.enums import (
     ShotStatus,
     WorkflowRunStatus,
 )
-from ai_video.domain.models import ReferenceSlot
+from ai_video.domain.models import ReferenceSlot, Shot
 from ai_video.domain.services import (
     ACTIVE_RUN_STATUSES,
+    TERMINAL_RUN_STATUSES,
     ActiveRunExistsError,
     bind_slot_asset,
     build_progress,
@@ -48,15 +49,18 @@ def session():
 def test_media_job_idempotency_key_includes_shot_kind_and_generation():
     run_id = uuid.uuid4()
     assert (
-        media_job_idempotency_key(run_id, "image", 2)
-        == f"{run_id}:shot1:image:gen2"
+        media_job_idempotency_key(run_id, 2, "image", 3)
+        == f"{run_id}:shot2:image:gen3"
     )
     assert (
-        media_job_idempotency_key(run_id, "video", 1)
+        media_job_idempotency_key(run_id, 1, "video", 1)
         == f"{run_id}:shot1:video:gen1"
     )
+    assert media_job_idempotency_key(
+        run_id, 1, "image", 1
+    ) != media_job_idempotency_key(run_id, 2, "image", 1)
     with pytest.raises(ValueError):
-        media_job_idempotency_key(run_id, "audio", 1)
+        media_job_idempotency_key(run_id, 1, "audio", 1)
 
 
 def test_generation_job_reuses_same_idempotency_key(session):
@@ -64,7 +68,7 @@ def test_generation_job_reuses_same_idempotency_key(session):
     session.flush()
     run = start_run(session, project.id)
     session.flush()
-    key = media_job_idempotency_key(run.id, "image", 1)
+    key = media_job_idempotency_key(run.id, 1, "image", 1)
 
     first, created_first = get_or_create_generation_job(
         session,
@@ -87,7 +91,7 @@ def test_generation_job_reuses_same_idempotency_key(session):
         project_id=project.id,
         workflow_run_id=run.id,
         job_type="video",
-        idempotency_key=media_job_idempotency_key(run.id, "video", 1),
+        idempotency_key=media_job_idempotency_key(run.id, 1, "video", 1),
         provider="mock",
     )
 
@@ -100,6 +104,57 @@ def test_generation_job_reuses_same_idempotency_key(session):
     assert first.provider == "mock"
     assert first.idempotency_key == key
     assert video.job_type == "video"
+
+
+def test_shots_approved_and_partial_failed_finish_run(session):
+    assert WorkflowRunStatus.SHOTS_APPROVED in TERMINAL_RUN_STATUSES
+    assert WorkflowRunStatus.PARTIAL_FAILED in TERMINAL_RUN_STATUSES
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    run = start_run(session, project.id)
+    session.flush()
+
+    set_run_stage(
+        session,
+        run,
+        "mark_shots_approved",
+        WorkflowRunStatus.SHOTS_APPROVED,
+    )
+    assert run.finished_at is not None
+    assert project.status == ProjectStatus.SHOTS_APPROVED
+    assert get_active_run(session, project.id) is None
+
+    set_run_stage(
+        session,
+        run,
+        "mark_partial_failed",
+        WorkflowRunStatus.PARTIAL_FAILED,
+    )
+    assert run.finished_at is not None
+    assert project.status == ProjectStatus.PARTIAL_FAILED
+    assert get_active_run(session, project.id) is None
+
+
+def test_duplicate_shot_number_is_rejected(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    create_shot(
+        session,
+        project_id=project.id,
+        shot_number=1,
+        sort_order=1,
+    )
+    session.flush()
+    with pytest.raises(IntegrityError):
+        with session.begin_nested():
+            session.add(
+                Shot(
+                    project_id=project.id,
+                    shot_number=1,
+                    sort_order=1,
+                )
+            )
+            session.flush()
 
 
 def test_awaiting_shot_review_is_active_and_blocks_another_run(session):

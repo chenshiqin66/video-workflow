@@ -8,6 +8,8 @@ class ProjectStatus(str, enum.Enum):
     CONTENT_APPROVED = "content_approved"
     AWAITING_SHOT_REVIEW = "awaiting_shot_review"
     SHOT_APPROVED = "shot_approved"
+    SHOTS_APPROVED = "shots_approved"
+    PARTIAL_FAILED = "partial_failed"
     READY_FOR_COMPOSE = "ready_for_compose"
     FAILED = "failed"
 
@@ -18,6 +20,8 @@ class WorkflowRunStatus(str, enum.Enum):
     CONTENT_APPROVED = "content_approved"
     AWAITING_SHOT_REVIEW = "awaiting_shot_review"
     SHOT_APPROVED = "shot_approved"
+    SHOTS_APPROVED = "shots_approved"
+    PARTIAL_FAILED = "partial_failed"
     READY_FOR_COMPOSE = "ready_for_compose"
     FAILED = "failed"
 
@@ -62,6 +66,7 @@ class ShotStatus(str, enum.Enum):
     AWAITING_REVIEW = "awaiting_review"
     APPROVED = "approved"
     REJECTED = "rejected"
+    FAILED = "failed"
 
 
 class ReferenceSlotStatus(str, enum.Enum):

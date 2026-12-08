@@ -1,33 +1,28 @@
-# Task 2 实施报告：内容输出 Schema 与 Mock fixtures
+# 任务 2 报告
 
-## 状态
+**状态：** 完成
 
-已完成。
+**提交：** `feat: 多镜枚举、并发/镜数配置、Shot 唯一约束与幂等键`
 
-## 实现内容
+**测试：**
+- `tests/test_multi_shot_enums_config.py`
+- `tests/test_shot_domain_services.py`
+- `tests/test_shot_enums_config.py`
+- `tests/test_shot_models.py`
+- `tests/test_workflow_unit.py`（28 passed）
+- `tests/test_api_integration.py -m "not media"`（16 passed, 1 deselected）
 
-- 新增六类内容角色的 Pydantic 输出模型，统一包含 `schema_version: Literal["1"]`、原始提示词和修订说明。
-- 为剧本场景、对白段落和分镜镜头增加结构化子模型与基础数值约束。
-- 新增 `build_for_role`，为 `brief`、`research`、`story`、`script`、`dialogue`、`storyboard` 生成确定性 fixture。
-- research fixture 明确区分事实与推断，并提供标记为占位数据的 sources；storyboard fixture 提供有序镜头、时长和对白引用。
-- 未知角色会抛出明确的 `ValueError`。
+**实现：**
+- `ProjectStatus` / `WorkflowRunStatus` 增加 `shots_approved`、`partial_failed`
+- `ShotStatus.FAILED`
+- `SHOTS_APPROVED`、`PARTIAL_FAILED` 进入 `TERMINAL_RUN_STATUSES`；`AWAITING_SHOT_REVIEW` 仍在 `ACTIVE_RUN_STATUSES`
+- `Settings.media_max_concurrency=2`、`max_shots_per_project=8`，并写入 `.env.example`
+- `Shot` 唯一约束 `(project_id, shot_number)`，`ensure_schema` 补 `uq_shots_project_id_shot_number`
+- 幂等键 `f"{run_id}:shot{shot_number}:{kind}:gen{generation}"`；`nodes._submit_media_job` 用镜头行的 `shot_number`
+- `ShotReviewCreate.shot_id` 对 approve / reject 必填
 
-## TDD 记录
-
-1. 先扩展 `tests/test_mock_agents.py`，覆盖六个角色的 Schema 校验、research 占位来源、分镜顺序和未知角色。
-2. RED：测试收集按预期因 `build_for_role` 尚不存在而失败。
-3. GREEN：完成最小 Schema 与 fixtures 后，目标测试 11/11 通过。
-
-## 验证
-
-- `.\.venv\Scripts\python.exe -m pytest tests/test_mock_agents.py -v`：11 passed。
-- 目标测试与既有事件排序用例联合复核：12 passed。
-- `git diff --check`：通过。
-- IDE lint：无错误。
-- 全量测试两次均为 42 passed、1 个既有排序用例失败；失败用例不同，均是相同时间戳下排序不稳定，单独复跑可通过。
-
-## 自审与关注点
-
-- 本次仅修改任务指定的 Agent Schema、mock runtime 和测试，保留工作区中既有的 `task-1-report.md` 未提交修改。
-- 既有 `list_artifacts` 与事件列表只按时间戳排序；SQLite 时间戳碰撞会造成测试偶发反序。建议后续增加稳定的次级排序键（如创建序号或 ID），但本任务未越界修改领域服务。
-- fixtures 是确定性开发数据，不应被当作事实来源；research source 已显式标记 `placeholder: true`。
+**顾虑：**
+- `post_shot_review` 仍忽略 body 里的 `shot_id`，继续取第一个 `awaiting_review` 镜头。校验已强制带上该字段，按镜恢复要等任务 5。
+- 已有库若存在重复 `(project_id, shot_number)`，`CREATE UNIQUE INDEX` 会失败。本机测试库有一条由红灯测试写入的重复行，已手工删掉后再建索引。
+- 现有媒体图仍只物化第 1 镜，因此线上键暂时还是 `shot1`。多镜键要等 fan-out 把 `shot_number` 写进各分支。
+- 配置项没有下限校验，`0` 或负数也能通过。

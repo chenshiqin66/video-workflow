@@ -951,12 +951,15 @@ class WorkflowNodes(_SliceAWorkflowNodes):
     ) -> dict[str, str]:
         project_id, run_id = self._ids(state)
         generation = self._media_generation(state, generation_key)
-        idempotency_key = media_job_idempotency_key(run_id, kind, generation)
         stage = "submit_image_job" if kind == "image" else "submit_video_job"
         state_key = "image_job_id" if kind == "image" else "video_job_id"
 
         with self.session_factory() as session, session.begin():
             _, run = self._load_context(session, project_id, run_id)
+            shot = self._require_shot(session, state, project_id)
+            idempotency_key = media_job_idempotency_key(
+                run_id, shot.shot_number, kind, generation
+            )
             if run.status != WorkflowRunStatus.SHOT_APPROVED:
                 set_run_stage(session, run, stage, WorkflowRunStatus.RUNNING)
             job, created = get_or_create_generation_job(
@@ -969,7 +972,6 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             )
             if not job.request_summary:
                 job.request_summary = prompt
-            shot = self._require_shot(session, state, project_id)
             if (
                 job.status != GenerationJobStatus.SUCCEEDED
                 and shot.status != ShotStatus.APPROVED
