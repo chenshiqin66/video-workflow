@@ -1,4 +1,5 @@
-from typing import NotRequired, TypedDict
+import operator
+from typing import Annotated, NotRequired, TypedDict
 
 
 class GraphState(TypedDict):
@@ -13,7 +14,12 @@ class GraphState(TypedDict):
     content_generations: NotRequired[dict[str, int]]
     revision_note: NotRequired[str | None]
     redo_from: NotRequired[str | None]
+    # 父图只保留物化结果。分支局部字段由镜头子图持有，避免并行 LastValue 冲突。
+    shot_ids: NotRequired[list[str]]
+    shot_results: NotRequired[Annotated[list[dict[str, str]], operator.add]]
+    # 分支局部：经 Send 注入子图，不回写父图。
     shot_id: NotRequired[str]
+    shot_number: NotRequired[int]
     first_frame_slot_id: NotRequired[str]
     image_job_id: NotRequired[str]
     video_job_id: NotRequired[str]
@@ -22,3 +28,11 @@ class GraphState(TypedDict):
     video_asset_id: NotRequired[str]
     media_generations: NotRequired[dict[str, int]]
     shot_revision_note: NotRequired[str | None]
+    shot_failed: NotRequired[bool]
+    shot_failure_reason: NotRequired[str]
+
+
+class ShotBranchOutput(TypedDict):
+    """子图回写父图的唯一通道。必须带 reducer，多镜才能在同一步汇合。"""
+
+    shot_results: Annotated[list[dict[str, str]], operator.add]

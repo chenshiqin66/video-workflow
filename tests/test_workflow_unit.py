@@ -1,4 +1,5 @@
 import shutil
+import threading
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -12,6 +13,7 @@ from ai_video.db import SessionLocal, init_db
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    GenerationJobStatus,
     MediaType,
     ProjectStatus,
     ReferenceSlotStatus,
@@ -27,7 +29,9 @@ from ai_video.domain.models import (
     WorkflowEvent,
     WorkflowRun,
 )
-from ai_video.domain.services import create_project, get_project, start_run
+from ai_video.domain.services import create_project, create_shot, get_project, start_run
+from ai_video.media.concurrency import MediaConcurrencyGate, reset_media_concurrency_gate
+from ai_video.media.providers.mock import MockMediaProvider
 from ai_video.workflow.graph import build_graph
 from ai_video.workflow.nodes import WorkflowNodes
 
@@ -41,6 +45,21 @@ CONTENT_TYPES = {
     ArtifactType.STORYBOARD,
 }
 
+TWO_SHOTS = [
+    {
+        "shot_number": 1,
+        "duration_seconds": 4.0,
+        "visual_description": "第一镜猫",
+        "dialogue_ref": "dialogue-1",
+    },
+    {
+        "shot_number": 2,
+        "duration_seconds": 6.0,
+        "visual_description": "第二镜路",
+        "dialogue_ref": "dialogue-2",
+    },
+]
+
 
 @pytest.fixture()
 def storage_root():
@@ -49,6 +68,27 @@ def storage_root():
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _reset_media_gate():
+    reset_media_concurrency_gate()
+    yield
+    reset_media_concurrency_gate()
+
+
+def _patch_storyboard(monkeypatch, shots: list[dict]) -> None:
+    """mock 默认镜头数不稳定，单测显式写入分镜再物化。"""
+    from ai_video.agents.runtime import run_content_step as original
+
+    def wrapped(**kwargs):
+        content = original(**kwargs)
+        if kwargs.get("role") == "storyboard":
+            content = dict(content)
+            content["shots"] = shots
+        return content
+
+    monkeypatch.setattr("ai_video.workflow.nodes.run_content_step", wrapped)
 
 
 def _create_run(**project_kwargs):
@@ -83,21 +123,34 @@ def _content_approve():
     )
 
 
-def _shot_review(decision, *, redo_from=None, comment=None):
-    return Command(
-        resume={
-            "decision": decision,
-            "comment": comment,
-            "redo_from": redo_from,
-        }
-    )
-
-
 def _interrupt_kinds(result) -> list[str]:
     return [item.value["kind"] for item in result.interrupts]
 
 
-def _invoke_to_shot_review(graph, config, project_id, run_id):
+def _shot_interrupts(result) -> dict[str, object]:
+    found = {}
+    for item in result.interrupts:
+        if item.value.get("kind") != "shot_review":
+            continue
+        assert item.value.get("shot_id"), "镜头 interrupt 必须带 shot_id"
+        found[item.value["shot_id"]] = item
+    return found
+
+
+def _resume_shot(interrupts, shot_id, decision, *, redo_from=None, comment=None):
+    match = interrupts[str(shot_id)]
+    return Command(
+        resume={
+            match.id: {
+                "decision": decision,
+                "comment": comment,
+                "redo_from": redo_from,
+            }
+        }
+    )
+
+
+def _invoke_to_shot_reviews(graph, config, project_id, run_id):
     started = graph.invoke(
         {"project_id": str(project_id), "workflow_run_id": str(run_id)},
         config=config,
@@ -105,8 +158,30 @@ def _invoke_to_shot_review(graph, config, project_id, run_id):
     )
     assert _interrupt_kinds(started) == ["content_review"]
     reviewed = graph.invoke(_content_approve(), config=config, version="v2")
-    assert _interrupt_kinds(reviewed) == ["shot_review"]
-    return reviewed
+    by_shot = _shot_interrupts(reviewed)
+    assert len(by_shot) >= 2
+    assert _interrupt_kinds(reviewed) == ["shot_review"] * len(by_shot)
+    return reviewed, by_shot
+
+
+def _load_shots(project_id) -> list[dict]:
+    with SessionLocal() as session:
+        shots = list(
+            session.scalars(
+                select(Shot)
+                .where(Shot.project_id == project_id)
+                .order_by(Shot.shot_number)
+            )
+        )
+        return [
+            {
+                "id": shot.id,
+                "number": shot.shot_number,
+                "status": shot.status,
+                "video_asset_id": shot.approved_video_asset_id,
+            }
+            for shot in shots
+        ]
 
 
 def test_context_load_rejects_mismatched_config_thread_id(storage_root):
@@ -129,14 +204,24 @@ def test_context_load_rejects_mismatched_config_thread_id(storage_root):
         )
 
 
-def test_happy_path_shot_approved(storage_root):
+def test_happy_path_shots_approved(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
     project_id, run_id, thread_id = _create_run()
     graph = _graph(storage_root)
     assert "mark_content_approved" not in graph.builder.nodes
-    assert "mark_shot_approved" in graph.builder.nodes
+    assert "mark_shot_approved" not in graph.builder.nodes
+    assert "materialize_shot_1" not in graph.builder.nodes
+    assert "materialize_all_shots" in graph.builder.nodes
+    assert "join_shots" in graph.builder.nodes
+    assert "shot_branch" in graph.builder.nodes
     config = {"configurable": {"thread_id": thread_id}}
 
-    _invoke_to_shot_review(graph, config, project_id, run_id)
+    reviewed, by_shot = _invoke_to_shot_reviews(
+        graph, config, project_id, run_id
+    )
+    shots = _load_shots(project_id)
+    assert [item["number"] for item in shots] == [1, 2]
+    assert set(by_shot) == {str(item["id"]) for item in shots}
 
     with SessionLocal() as session:
         assert (
@@ -157,8 +242,26 @@ def test_happy_path_shot_approved(storage_root):
         )
         assert len(content_events) == 1
 
+    first_id = str(shots[0]["id"])
+    second_id = str(shots[1]["id"])
+    original_second = by_shot[second_id]
+    mid = graph.invoke(
+        _resume_shot(by_shot, first_id, "approve"),
+        config=config,
+        version="v2",
+    )
+    still = _shot_interrupts(mid)
+    assert list(still) == [second_id]
+    assert still[second_id].id == original_second.id
+    assert _load_shots(project_id)[0]["status"] == ShotStatus.APPROVED
+    with SessionLocal() as session:
+        assert (
+            get_project(session, project_id).status
+            == ProjectStatus.AWAITING_SHOT_REVIEW
+        )
+
     approved = graph.invoke(
-        _shot_review("approve"),
+        _resume_shot(still, second_id, "approve"),
         config=config,
         version="v2",
     )
@@ -167,11 +270,11 @@ def test_happy_path_shot_approved(storage_root):
     with SessionLocal() as session:
         assert (
             get_project(session, project_id).status
-            == ProjectStatus.SHOT_APPROVED
+            == ProjectStatus.SHOTS_APPROVED
         )
         run = session.get(WorkflowRun, run_id)
-        assert run.status == WorkflowRunStatus.SHOT_APPROVED
-        assert run.current_stage == "shot_approved"
+        assert run.status == WorkflowRunStatus.SHOTS_APPROVED
+        assert run.current_stage == "shots_approved"
         assert run.finished_at is not None
         artifacts = list(
             session.scalars(
@@ -184,9 +287,6 @@ def test_happy_path_shot_approved(storage_root):
                     GenerationJob.workflow_run_id == run_id
                 )
             )
-        )
-        shots = list(
-            session.scalars(select(Shot).where(Shot.project_id == project_id))
         )
         slots = list(
             session.scalars(
@@ -206,6 +306,21 @@ def test_happy_path_shot_approved(storage_root):
                 )
             )
         )
+        joined = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "shots_approved",
+                )
+            )
+        )
+        stored_shots = list(
+            session.scalars(
+                select(Shot)
+                .where(Shot.project_id == project_id)
+                .order_by(Shot.shot_number)
+            )
+        )
 
     content = [item for item in artifacts if item.artifact_type in CONTENT_TYPES]
     prompts = [
@@ -216,33 +331,43 @@ def test_happy_path_shot_approved(storage_root):
     assert len(content) == 6
     assert all(item.status == ArtifactStatus.APPROVED for item in content)
     assert all(item.created_by_task_id.endswith(":gen0") for item in content)
-    assert len(prompts) == 1
-    assert prompts[0].created_by_task_id == f"{run_id}:video_prompt:gen0"
-    assert {job.job_type for job in jobs} == {"image", "video"}
+    assert {item.created_by_task_id for item in prompts} == {
+        f"{run_id}:shot1:video_prompt:gen0",
+        f"{run_id}:shot2:video_prompt:gen0",
+    }
     assert {job.idempotency_key for job in jobs} == {
         f"{run_id}:shot1:image:gen0",
         f"{run_id}:shot1:video:gen0",
+        f"{run_id}:shot2:image:gen0",
+        f"{run_id}:shot2:video:gen0",
     }
-    assert len(shots) == 1
-    assert shots[0].shot_number == 1
-    assert shots[0].status == ShotStatus.APPROVED
-    assert len(slots) == 1
-    assert slots[0].slot_type == "first_frame"
-    assert slots[0].status == ReferenceSlotStatus.READY
+    assert all(job.status == GenerationJobStatus.SUCCEEDED for job in jobs)
+    assert len(stored_shots) == 2
+    assert all(item.status == ShotStatus.APPROVED for item in stored_shots)
+    assert len(slots) == 2
+    assert all(item.slot_type == "first_frame" for item in slots)
+    assert all(item.status == ReferenceSlotStatus.READY for item in slots)
     image_assets = [item for item in assets if item.media_type == MediaType.IMAGE]
     video_assets = [item for item in assets if item.media_type == MediaType.VIDEO]
-    assert len(image_assets) == 1
-    assert len(video_assets) == 1
-    assert slots[0].selected_asset_id == image_assets[0].id
-    assert shots[0].approved_video_asset_id == video_assets[0].id
-    assert Path(image_assets[0].storage_uri).is_file()
-    assert Path(video_assets[0].storage_uri).is_file()
-    assert len(shot_events) == 1
+    assert len(image_assets) == 2
+    assert len(video_assets) == 2
+    assert {item.selected_asset_id for item in slots} == {
+        item.id for item in image_assets
+    }
+    assert {item.approved_video_asset_id for item in stored_shots} == {
+        item.id for item in video_assets
+    }
+    assert all(Path(item.storage_uri).is_file() for item in assets)
+    assert len(shot_events) == 2
+    assert len(joined) == 1
+    assert reviewed.interrupts
 
 
 def test_reject_redo_from_story_rebuilds_only_story_and_downstream(
+    monkeypatch,
     storage_root,
 ):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
     project_id, run_id, thread_id = _create_run()
     graph = build_graph(
         InMemorySaver(),
@@ -315,7 +440,7 @@ def test_reject_redo_from_story_rebuilds_only_story_and_downstream(
         config=config,
         version="v2",
     )
-    assert _interrupt_kinds(approved) == ["shot_review"]
+    assert sorted(_interrupt_kinds(approved)) == ["shot_review", "shot_review"]
 
     with SessionLocal() as session:
         assert (
@@ -424,59 +549,76 @@ def _asset_for_job(session, job_id):
     )
 
 
-def test_reject_video_keeps_first_frame(storage_root):
+def test_reject_video_keeps_first_frame(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
     project_id, run_id, thread_id = _create_run()
     graph = _graph(storage_root)
     config = {"configurable": {"thread_id": thread_id}}
-    _invoke_to_shot_review(graph, config, project_id, run_id)
+    _reviewed, by_shot = _invoke_to_shot_reviews(
+        graph, config, project_id, run_id
+    )
+    shots = _load_shots(project_id)
+    kept_id = str(shots[0]["id"])
+    redo_id = str(shots[1]["id"])
 
     with SessionLocal() as session:
         image_job = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:image:gen0"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:image:gen0"
             )
         )
         video_job = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:video:gen0"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:video:gen0"
             )
         )
         first_frame_id = _asset_for_job(session, image_job.id).id
         original_video_id = _asset_for_job(session, video_job.id).id
+        kept_video_id = _load_video_asset_id(session, run_id, 1)
 
-    rejected = graph.invoke(
-        _shot_review("reject", redo_from="video", comment="改镜头"),
+    approved_other = graph.invoke(
+        _resume_shot(by_shot, kept_id, "approve"),
         config=config,
         version="v2",
     )
-    assert _interrupt_kinds(rejected) == ["shot_review"]
+    waiting = _shot_interrupts(approved_other)
+    assert list(waiting) == [redo_id]
+    assert _load_shots(project_id)[0]["status"] == ShotStatus.APPROVED
+
+    rejected = graph.invoke(
+        _resume_shot(waiting, redo_id, "reject", redo_from="video", comment="改镜头"),
+        config=config,
+        version="v2",
+    )
+    assert list(_shot_interrupts(rejected)) == [redo_id]
 
     with SessionLocal() as session:
         image_job = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:image:gen0"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:image:gen0"
             )
         )
         assert (
             session.scalar(
                 select(GenerationJob).where(
                     GenerationJob.idempotency_key
-                    == f"{run_id}:shot1:image:gen1"
+                    == f"{run_id}:shot2:image:gen1"
                 )
             )
             is None
         )
         video_gen1 = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:video:gen1"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:video:gen1"
             )
         )
         assert video_gen1 is not None
         assert _asset_for_job(session, image_job.id).id == first_frame_id
         new_video_id = _asset_for_job(session, video_gen1.id).id
         assert new_video_id != original_video_id
+        assert _load_video_asset_id(session, run_id, 1) == kept_video_id
         slot = session.scalar(
-            select(ReferenceSlot).where(ReferenceSlot.project_id == project_id)
+            select(ReferenceSlot).where(ReferenceSlot.shot_id == uuid.UUID(redo_id))
         )
         assert slot.selected_asset_id == first_frame_id
         prompts = list(
@@ -484,12 +626,13 @@ def test_reject_video_keeps_first_frame(storage_root):
                 select(Artifact).where(
                     Artifact.project_id == project_id,
                     Artifact.artifact_type == ArtifactType.VIDEO_PROMPT,
+                    Artifact.created_by_task_id.like(f"{run_id}:shot2:%"),
                 )
             )
         )
         assert {item.created_by_task_id for item in prompts} == {
-            f"{run_id}:video_prompt:gen0",
-            f"{run_id}:video_prompt:gen1",
+            f"{run_id}:shot2:video_prompt:gen0",
+            f"{run_id}:shot2:video_prompt:gen1",
         }
         revised = next(
             item
@@ -497,61 +640,87 @@ def test_reject_video_keeps_first_frame(storage_root):
             if item.created_by_task_id.endswith(":gen1")
         )
         assert revised.content_json["revision_note"] == "改镜头"
+        assert (
+            session.scalar(
+                select(GenerationJob).where(
+                    GenerationJob.idempotency_key == f"{run_id}:shot1:video:gen1"
+                )
+            )
+            is None
+        )
 
     finished = graph.invoke(
-        _shot_review("approve"),
+        _resume_shot(_shot_interrupts(rejected), redo_id, "approve"),
         config=config,
         version="v2",
     )
     assert not finished.interrupts
+    done = {item["id"]: item for item in _load_shots(project_id)}
+    assert done[uuid.UUID(kept_id)]["status"] == ShotStatus.APPROVED
+    assert done[uuid.UUID(kept_id)]["video_asset_id"] == kept_video_id
+    assert done[uuid.UUID(redo_id)]["status"] == ShotStatus.APPROVED
+    assert done[uuid.UUID(redo_id)]["video_asset_id"] == new_video_id
     with SessionLocal() as session:
-        shot = session.scalar(
-            select(Shot).where(Shot.project_id == project_id)
-        )
-        assert shot.status == ShotStatus.APPROVED
-        assert shot.approved_video_asset_id == new_video_id
         assert (
             get_project(session, project_id).status
-            == ProjectStatus.SHOT_APPROVED
+            == ProjectStatus.SHOTS_APPROVED
         )
 
 
-def test_reject_first_frame_regenerates_both(storage_root):
+def test_reject_first_frame_regenerates_both(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
     project_id, run_id, thread_id = _create_run()
     graph = _graph(storage_root)
     config = {"configurable": {"thread_id": thread_id}}
-    _invoke_to_shot_review(graph, config, project_id, run_id)
+    _reviewed, by_shot = _invoke_to_shot_reviews(
+        graph, config, project_id, run_id
+    )
+    shots = _load_shots(project_id)
+    kept_id = str(shots[0]["id"])
+    redo_id = str(shots[1]["id"])
 
     with SessionLocal() as session:
         image_gen0 = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:image:gen0"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:image:gen0"
             )
         )
         video_gen0 = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:video:gen0"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:video:gen0"
             )
         )
         original_image_id = _asset_for_job(session, image_gen0.id).id
         original_video_id = _asset_for_job(session, video_gen0.id).id
+        kept_video_id = _load_video_asset_id(session, run_id, 1)
 
-    rejected = graph.invoke(
-        _shot_review("reject", redo_from="first_frame", comment="重画首帧"),
+    after_keep = graph.invoke(
+        _resume_shot(by_shot, kept_id, "approve"),
         config=config,
         version="v2",
     )
-    assert _interrupt_kinds(rejected) == ["shot_review"]
+    rejected = graph.invoke(
+        _resume_shot(
+            _shot_interrupts(after_keep),
+            redo_id,
+            "reject",
+            redo_from="first_frame",
+            comment="重画首帧",
+        ),
+        config=config,
+        version="v2",
+    )
+    assert list(_shot_interrupts(rejected)) == [redo_id]
 
     with SessionLocal() as session:
         image_gen1 = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:image:gen1"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:image:gen1"
             )
         )
         video_gen1 = session.scalar(
             select(GenerationJob).where(
-                GenerationJob.idempotency_key == f"{run_id}:shot1:video:gen1"
+                GenerationJob.idempotency_key == f"{run_id}:shot2:video:gen1"
             )
         )
         assert image_gen1 is not None
@@ -561,39 +730,38 @@ def test_reject_first_frame_regenerates_both(storage_root):
         assert new_image_id != original_image_id
         assert new_video_id != original_video_id
         slot = session.scalar(
-            select(ReferenceSlot).where(ReferenceSlot.project_id == project_id)
+            select(ReferenceSlot).where(ReferenceSlot.shot_id == uuid.UUID(redo_id))
         )
         assert slot.status == ReferenceSlotStatus.READY
         assert slot.selected_asset_id == new_image_id
+        assert _load_video_asset_id(session, run_id, 1) == kept_video_id
         assert (
             session.scalar(
-                select(Shot).where(Shot.project_id == project_id)
-            ).shot_number
-            == 1
+                select(GenerationJob).where(
+                    GenerationJob.idempotency_key == f"{run_id}:shot1:image:gen1"
+                )
+            )
+            is None
         )
-        shots = list(
-            session.scalars(select(Shot).where(Shot.project_id == project_id))
-        )
-        assert len(shots) == 1
 
     finished = graph.invoke(
-        _shot_review("approve"),
+        _resume_shot(_shot_interrupts(rejected), redo_id, "approve"),
         config=config,
         version="v2",
     )
     assert not finished.interrupts
+    done = {str(item["id"]): item for item in _load_shots(project_id)}
+    assert done[redo_id]["video_asset_id"] == new_video_id
+    assert done[kept_id]["video_asset_id"] == kept_video_id
     with SessionLocal() as session:
-        shot = session.scalar(
-            select(Shot).where(Shot.project_id == project_id)
-        )
-        assert shot.approved_video_asset_id == new_video_id
         assert (
             get_project(session, project_id).status
-            == ProjectStatus.SHOT_APPROVED
+            == ProjectStatus.SHOTS_APPROVED
         )
 
 
-def test_image_job_idempotent_on_replay(storage_root):
+def test_image_job_idempotent_on_replay(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
     project_id, run_id, _ = _create_run()
     nodes = WorkflowNodes(
         session_factory=SessionLocal,
@@ -614,11 +782,13 @@ def test_image_job_idempotent_on_replay(storage_root):
         state.update(node(state))
 
     bare_state = dict(state)
-    first_shot = nodes.materialize_shot_1(bare_state)
-    second_shot = nodes.materialize_shot_1(bare_state)
+    first_shot = nodes.materialize_all_shots(bare_state)
+    second_shot = nodes.materialize_all_shots(bare_state)
     assert first_shot == second_shot
-    state.update(first_shot)
-    assert nodes.materialize_shot_1(state) == first_shot
+    assert len(first_shot["shot_ids"]) == 2
+    state["shot_id"] = first_shot["shot_ids"][0]
+    state["shot_number"] = 1
+    state["media_generations"] = {"first_frame": 0, "video": 0}
     state.update(nodes.ensure_first_frame_slot(state))
 
     first_job = nodes.submit_image_job(state)
@@ -631,7 +801,11 @@ def test_image_job_idempotent_on_replay(storage_root):
 
     with SessionLocal() as session:
         shots = list(
-            session.scalars(select(Shot).where(Shot.project_id == project_id))
+            session.scalars(
+                select(Shot)
+                .where(Shot.project_id == project_id)
+                .order_by(Shot.shot_number)
+            )
         )
         jobs = list(
             session.scalars(
@@ -649,11 +823,242 @@ def test_image_job_idempotent_on_replay(storage_root):
                 )
             )
         )
-    assert len(shots) == 1
-    assert shots[0].shot_number == 1
+    assert [item.shot_number for item in shots] == [1, 2]
     assert len(jobs) == 1
     assert jobs[0].idempotency_key == f"{run_id}:shot1:image:gen0"
     assert jobs[0].status.value == "succeeded"
     assert jobs[0].provider_task_id
     assert len(image_assets) == 1
     assert str(image_assets[0].id) == first_asset["first_frame_asset_id"]
+
+
+def test_one_shot_job_failure_joins_partial_failed(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
+
+    class FailSecondImage(MockMediaProvider):
+        def __init__(self):
+            self.fail_ids: set[str] = set()
+
+        def submit_image(self, *, prompt: str, output_path):
+            task_id = super().submit_image(prompt=prompt, output_path=output_path)
+            if "第二镜路" in prompt:
+                self.fail_ids.add(task_id)
+            return task_id
+
+        def poll(self, *, provider_task_id: str):
+            if provider_task_id in self.fail_ids:
+                return "failed"
+            return "succeeded"
+
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_media_provider",
+        lambda: FailSecondImage(),
+    )
+    project_id, run_id, thread_id = _create_run()
+    graph = _graph(storage_root)
+    config = {"configurable": {"thread_id": thread_id}}
+    started = graph.invoke(
+        {"project_id": str(project_id), "workflow_run_id": str(run_id)},
+        config=config,
+        version="v2",
+    )
+    assert _interrupt_kinds(started) == ["content_review"]
+    reviewed = graph.invoke(_content_approve(), config=config, version="v2")
+    by_shot = _shot_interrupts(reviewed)
+    shots = _load_shots(project_id)
+    assert shots[1]["status"] == ShotStatus.FAILED
+    assert list(by_shot) == [str(shots[0]["id"])]
+
+    finished = graph.invoke(
+        _resume_shot(by_shot, shots[0]["id"], "approve"),
+        config=config,
+        version="v2",
+    )
+    assert not finished.interrupts
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.PARTIAL_FAILED
+        assert run.current_stage == "partial_failed"
+        assert run.finished_at is not None
+        assert run.last_error is None
+        assert (
+            get_project(session, project_id).status
+            == ProjectStatus.PARTIAL_FAILED
+        )
+        failed_job = session.scalar(
+            select(GenerationJob).where(
+                GenerationJob.idempotency_key == f"{run_id}:shot2:image:gen0"
+            )
+        )
+        assert failed_job.status == GenerationJobStatus.FAILED
+        assert (
+            session.scalar(
+                select(GenerationJob).where(
+                    GenerationJob.idempotency_key == f"{run_id}:shot2:video:gen0"
+                )
+            )
+            is None
+        )
+    done = _load_shots(project_id)
+    assert done[0]["status"] == ShotStatus.APPROVED
+    assert done[1]["status"] == ShotStatus.FAILED
+
+
+def test_concurrency_gate_one_still_approves_all_shots(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
+    gate = MediaConcurrencyGate(1)
+    observed = {"current": 0, "max": 0}
+    lock = threading.Lock()
+
+    class TrackingGate:
+        def __enter__(self):
+            gate.acquire()
+            with lock:
+                observed["current"] += 1
+                observed["max"] = max(observed["max"], observed["current"])
+            return self
+
+        def __exit__(self, *args):
+            with lock:
+                observed["current"] -= 1
+            gate.release()
+
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_media_concurrency_gate",
+        lambda: TrackingGate(),
+    )
+    project_id, run_id, thread_id = _create_run()
+    graph = _graph(storage_root)
+    config = {"configurable": {"thread_id": thread_id}}
+    _reviewed, by_shot = _invoke_to_shot_reviews(
+        graph, config, project_id, run_id
+    )
+    pending = by_shot
+    for shot in _load_shots(project_id):
+        step = graph.invoke(
+            _resume_shot(pending, shot["id"], "approve"),
+            config=config,
+            version="v2",
+        )
+        pending = _shot_interrupts(step)
+    assert not pending
+    assert (
+        _load_shots(project_id)[0]["status"]
+        == _load_shots(project_id)[1]["status"]
+        == ShotStatus.APPROVED
+    )
+    with SessionLocal() as session:
+        assert (
+            session.get(WorkflowRun, run_id).status
+            == WorkflowRunStatus.SHOTS_APPROVED
+        )
+    assert observed["max"] == 1
+    assert observed["current"] == 0
+
+
+def test_empty_storyboard_fails_run_without_joining(monkeypatch, storage_root):
+    _patch_storyboard(monkeypatch, [])
+    project_id, run_id, thread_id = _create_run()
+    graph = _graph(storage_root)
+    config = {"configurable": {"thread_id": thread_id}}
+    started = graph.invoke(
+        {"project_id": str(project_id), "workflow_run_id": str(run_id)},
+        config=config,
+        version="v2",
+    )
+    assert _interrupt_kinds(started) == ["content_review"]
+    finished = graph.invoke(_content_approve(), config=config, version="v2")
+    assert not finished.interrupts
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.FAILED
+        assert run.finished_at is not None
+        assert (
+            get_project(session, project_id).status == ProjectStatus.FAILED
+        )
+        assert _load_shots(project_id) == []
+        assert (
+            session.scalar(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "shots_approved",
+                )
+            )
+            is None
+        )
+
+
+def test_fanout_uses_materialized_ids_and_records_truncation(
+    monkeypatch, storage_root
+):
+    from ai_video.config import get_settings
+
+    shots = [
+        {
+            "shot_number": index,
+            "duration_seconds": 3.0,
+            "visual_description": f"镜头{index}",
+            "dialogue_ref": None,
+        }
+        for index in range(1, 4)
+    ]
+    _patch_storyboard(monkeypatch, shots)
+    base = get_settings()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_settings",
+        lambda: base.model_copy(update={"max_shots_per_project": 2}),
+    )
+    project_id, run_id, thread_id = _create_run()
+    graph = _graph(storage_root)
+    config = {"configurable": {"thread_id": thread_id}}
+    started = graph.invoke(
+        {"project_id": str(project_id), "workflow_run_id": str(run_id)},
+        config=config,
+        version="v2",
+    )
+    assert _interrupt_kinds(started) == ["content_review"]
+    with SessionLocal() as session:
+        create_shot(
+            session,
+            project_id=project_id,
+            shot_number=9,
+            visual_description="不应进入 fan-out",
+            status=ShotStatus.PENDING,
+        )
+        session.commit()
+
+    reviewed = graph.invoke(_content_approve(), config=config, version="v2")
+    by_shot = _shot_interrupts(reviewed)
+    rows = _load_shots(project_id)
+    assert [item["number"] for item in rows] == [1, 2, 9]
+    assert set(by_shot) == {str(item["id"]) for item in rows if item["number"] != 9}
+    assert rows[2]["status"] == ShotStatus.PENDING
+    with SessionLocal() as session:
+        event = session.scalar(
+            select(WorkflowEvent).where(
+                WorkflowEvent.workflow_run_id == run_id,
+                WorkflowEvent.event_type == "shots_truncated",
+            )
+        )
+        assert event.payload_json["original_count"] == 3
+        assert event.payload_json["kept_count"] == 2
+        stray_jobs = list(
+            session.scalars(
+                select(GenerationJob).where(
+                    GenerationJob.workflow_run_id == run_id,
+                    GenerationJob.idempotency_key.like("%:shot9:%"),
+                )
+            )
+        )
+        assert stray_jobs == []
+
+
+def _load_video_asset_id(session, run_id, shot_number: int):
+    job = session.scalar(
+        select(GenerationJob).where(
+            GenerationJob.idempotency_key
+            == f"{run_id}:shot{shot_number}:video:gen0"
+        )
+    )
+    asset = _asset_for_job(session, job.id)
+    return asset.id
