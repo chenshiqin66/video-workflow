@@ -11,4 +11,5 @@ storage/**
 .mypy_cache/
 node_modules/
 dist/
+*.tsbuildinfo
 *.egg-info/
