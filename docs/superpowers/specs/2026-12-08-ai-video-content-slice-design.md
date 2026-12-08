@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 B：内容创作闭环设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 自检完成，待用户审阅  
+> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-content-slice.md`  
 > **前置：** 切片 A（骨架验证）已合并至 `master`  
 > **依据：** `AI视频生成系统_需求分析与系统设计说明书.md`、切片 A spec  
 > **Superpowers 阶段：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
