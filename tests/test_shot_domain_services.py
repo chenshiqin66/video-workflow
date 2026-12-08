@@ -18,6 +18,7 @@ from ai_video.domain.services import (
     TERMINAL_RUN_STATUSES,
     ActiveRunExistsError,
     PartialFailedBlocksNewRunError,
+    TerminalProjectBlocksNewRunError,
     bind_slot_asset,
     build_progress,
     create_asset,
@@ -199,6 +200,33 @@ def test_shots_approved_and_partial_failed_finish_run(session):
     assert project.status == ProjectStatus.PARTIAL_FAILED
     assert get_active_run(session, project.id) is None
     with pytest.raises(PartialFailedBlocksNewRunError):
+        start_run(session, project.id)
+
+
+def test_shots_approved_and_composed_block_new_run(session):
+    assert WorkflowRunStatus.COMPOSED in TERMINAL_RUN_STATUSES
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    run = start_run(session, project.id)
+    session.flush()
+
+    set_run_stage(
+        session,
+        run,
+        "mark_shots_approved",
+        WorkflowRunStatus.SHOTS_APPROVED,
+    )
+    with pytest.raises(TerminalProjectBlocksNewRunError, match="终态"):
+        start_run(session, project.id)
+
+    set_run_stage(
+        session,
+        run,
+        "mark_composed",
+        WorkflowRunStatus.COMPOSED,
+    )
+    assert project.status == ProjectStatus.COMPOSED
+    with pytest.raises(TerminalProjectBlocksNewRunError, match="终态"):
         start_run(session, project.id)
 
 

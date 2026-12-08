@@ -121,6 +121,8 @@ class ProgressRead(BaseModel):
     events: list[WorkflowEventRead] = Field(default_factory=list)
     shots: list[ShotRead] = Field(default_factory=list)
     audio_status: str = "pending"
+    composition_status: str = "idle"
+    composition_asset_id: uuid.UUID | None = None
 
 
 class ReviewCreate(BaseModel):

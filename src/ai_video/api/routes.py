@@ -39,6 +39,7 @@ from ai_video.domain.schemas import (
 from ai_video.domain.services import (
     ActiveRunExistsError,
     PartialFailedBlocksNewRunError,
+    TerminalProjectBlocksNewRunError,
     TERMINAL_RUN_STATUSES,
     append_event,
     build_progress,
@@ -130,7 +131,7 @@ def read_progress(project_id: uuid.UUID, session: SessionDep):
     status_code=status.HTTP_201_CREATED,
 )
 def post_run(project_id: uuid.UUID, session: SessionDep, graph: GraphDep):
-    """新开运行。项目已是 partial_failed 时返回 409，必须先重试失败镜头。"""
+    """新开运行。partial_failed / shots_approved / composed 时返回 409。"""
     _project_or_404(session, project_id)
     try:
         run = start_run(session, project_id)
@@ -151,6 +152,21 @@ def post_run(project_id: uuid.UUID, session: SessionDep, graph: GraphDep):
             detail={
                 "message": "项目处于部分失败，请先重试失败镜头，不能新开运行",
                 "workflow_run_id": str(partial_run.id) if partial_run else None,
+            },
+        ) from None
+    except TerminalProjectBlocksNewRunError:
+        session.rollback()
+        terminal_run = session.scalar(
+            select(WorkflowRun)
+            .where(WorkflowRun.project_id == project_id)
+            .order_by(WorkflowRun.started_at.desc(), WorkflowRun.id.desc())
+            .limit(1)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "项目已处于终态，不能新开运行",
+                "workflow_run_id": str(terminal_run.id) if terminal_run else None,
             },
         ) from None
     except ActiveRunExistsError:

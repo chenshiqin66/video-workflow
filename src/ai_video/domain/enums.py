@@ -11,6 +11,7 @@ class ProjectStatus(str, enum.Enum):
     SHOTS_APPROVED = "shots_approved"
     PARTIAL_FAILED = "partial_failed"
     READY_FOR_COMPOSE = "ready_for_compose"
+    COMPOSED = "composed"
     FAILED = "failed"
 
 
@@ -23,6 +24,7 @@ class WorkflowRunStatus(str, enum.Enum):
     SHOTS_APPROVED = "shots_approved"
     PARTIAL_FAILED = "partial_failed"
     READY_FOR_COMPOSE = "ready_for_compose"
+    COMPOSED = "composed"
     FAILED = "failed"
 
 
@@ -80,6 +82,7 @@ class MediaType(str, enum.Enum):
     IMAGE = "image"
     VIDEO = "video"
     AUDIO = "audio"
+    COMPOSITION = "composition"
 
 
 class AudioStatus(str, enum.Enum):

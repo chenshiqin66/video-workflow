@@ -52,6 +52,7 @@ TERMINAL_RUN_STATUSES = (
     WorkflowRunStatus.SHOTS_APPROVED,
     WorkflowRunStatus.PARTIAL_FAILED,
     WorkflowRunStatus.READY_FOR_COMPOSE,
+    WorkflowRunStatus.COMPOSED,
     WorkflowRunStatus.FAILED,
 )
 
@@ -81,6 +82,10 @@ class ActiveRunExistsError(RuntimeError):
 
 class PartialFailedBlocksNewRunError(RuntimeError):
     """项目仍是部分失败。新开运行会让失败镜头的 retry 绑错工作流。"""
+
+
+class TerminalProjectBlocksNewRunError(RuntimeError):
+    """项目已是 shots_approved 或 composed，禁止再开新运行。"""
 
 
 def create_project(
@@ -139,6 +144,9 @@ def start_run(session: Session, project_id: uuid.UUID) -> WorkflowRun:
     checkpoint 都在原运行上，此时再 ``start_run`` 会造出更新的无关运行，
     retry 无法安全绑定。须先 ``POST /shots/{id}/retry``，等项目离开
     ``partial_failed`` 之后才能新开。
+
+    项目状态为 ``shots_approved`` 或 ``composed`` 时也拒绝，避免再开一轮
+    覆盖已齐套镜头或已合成成片。
     """
     # 锁定项目行，使同一项目的并发启动请求串行检查活动运行。
     project = session.scalar(
@@ -149,6 +157,13 @@ def start_run(session: Session, project_id: uuid.UUID) -> WorkflowRun:
     if project.status == ProjectStatus.PARTIAL_FAILED:
         raise PartialFailedBlocksNewRunError(
             f"项目处于部分失败，不能新开运行：{project_id}"
+        )
+    if project.status in {
+        ProjectStatus.SHOTS_APPROVED,
+        ProjectStatus.COMPOSED,
+    }:
+        raise TerminalProjectBlocksNewRunError(
+            f"项目已处于终态，不能新开运行：{project_id}"
         )
     if get_active_run(session, project_id) is not None:
         raise ActiveRunExistsError(f"项目已有活动运行：{project_id}")

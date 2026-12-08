@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     audio_api_base_url: str = ""
     audio_api_model: str = ""
     audio_max_concurrency: int = 2
+    compose_mode: Literal["mock", "ffmpeg"] = "mock"
+    ffmpeg_path: str = "ffmpeg"
 
 
 @lru_cache

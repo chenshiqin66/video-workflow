@@ -327,62 +327,25 @@ def test_happy_path_reaches_shots_approved():
         }
 
 
-def test_new_run_after_shots_approved_reenters_shot_review():
-    """shots_approved 后再开运行，终态镜头必须重新待审，不能卡在 409。"""
+def test_new_run_after_shots_approved_returns_409():
+    """shots_approved 后禁止新开运行，须走成片而不是再开一轮。"""
     app = create_app()
     with TestClient(app) as client:
         project_id = _run_to_shot_review(client, "Rematerialize")
         first = _progress(client, project_id)
         first_run_id = first["workflow_run"]["id"]
-        shot_ids = {
-            shot["shot_number"]: shot["id"] for shot in first["shots"]
-        }
         for shot in first["shots"]:
             assert _approve_shot(client, project_id, shot["id"]).status_code == 200
         done = _progress(client, project_id)
         assert done["status"] == "shots_approved"
-        previous_assets = {
-            shot["shot_number"]: shot["approved_video_asset_id"]
-            for shot in done["shots"]
-        }
-        assert all(previous_assets.values())
 
         second = client.post(f"/api/v1/projects/{project_id}/runs")
-        assert second.status_code == 201
-        assert second.json()["id"] != first_run_id
-        assert _progress(client, project_id)["status"] == "awaiting_review"
-        _approve_content(client, project_id)
-
-        waiting = _progress(client, project_id)
-        second_run_id = waiting["workflow_run"]["id"]
-        assert second_run_id != first_run_id
-        assert waiting["status"] == "awaiting_shot_review"
-        assert waiting["current_stage"] == "await_shot_review"
-        assert {shot["status"] for shot in waiting["shots"]} == {
-            "awaiting_review"
-        }
-        assert {
-            shot["shot_number"]: shot["id"] for shot in waiting["shots"]
-        } == shot_ids
-        assert all(shot["approved_video_asset_id"] is None for shot in waiting["shots"])
-        for shot in waiting["shots"]:
-            approved = _approve_shot(client, project_id, shot["id"])
-            assert approved.status_code == 200
-
-        again = _progress(client, project_id)
-        assert again["status"] == "shots_approved"
-        assert again["workflow_run"]["id"] == second_run_id
-        assert _event_count(again["events"], "shots_approved") == 2
-        for shot in again["shots"]:
-            assert shot["status"] == "approved"
-            assert shot["approved_video_asset_id"]
-            assert (
-                shot["approved_video_asset_id"]
-                != previous_assets[shot["shot_number"]]
-            )
-        assert f"{second_run_id}:shot1:video:gen0" in _idempotency_keys(
-            again, "video"
-        )
+        assert second.status_code == 409
+        assert "终态" in second.json()["detail"]["message"]
+        assert second.json()["detail"]["workflow_run_id"] == first_run_id
+        progress = _progress(client, project_id)
+        assert progress["status"] == "shots_approved"
+        assert progress["workflow_run"]["id"] == first_run_id
 
 
 def test_reject_requires_redo_from():
