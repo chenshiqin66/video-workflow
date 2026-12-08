@@ -44,7 +44,7 @@
 内容 `await_content_review`：
 
 - `reject` → 同切片 B（内容 `redo_from`）  
-- `approve` → 进入：
+- `approve` → 先写入内容链 `approved` 与事件 `content_approved`（可在审核节点内完成，**不再**以 `mark_content_approved` 为终态），然后进入：
 
 ```text
 materialize_shot_1
@@ -58,6 +58,8 @@ materialize_shot_1
   → await_shot_review
   → mark_shot_approved
 ```
+
+切片 B 的 `mark_content_approved` 节点删除或改为可选的透传节点；Run/Project 成功终态以 `shot_approved` 为准。
 
 ### 2.2 镜头驳回
 
