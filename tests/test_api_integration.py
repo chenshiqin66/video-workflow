@@ -1,4 +1,5 @@
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -119,44 +120,45 @@ def _first_frame(client: TestClient, shot_id: str) -> dict:
 
 
 def _assert_media_bundle(client: TestClient, progress: dict) -> None:
-    """镜头已通过：一支镜头、首帧槽 ready、image 与 video 素材和任务都在。"""
-    assert progress["status"] == "shot_approved"
-    assert progress["current_stage"] == "shot_approved"
-    assert progress["workflow_run"]["status"] == "shot_approved"
-    assert len(progress["shots"]) == 1
-    shot = progress["shots"][0]
-    assert shot["status"] == "approved"
-    assert shot["shot_number"] == 1
-    assert shot["approved_video_asset_id"]
-
-    slot = _first_frame(client, shot["id"])
-    image_asset = client.get(f"/api/v1/assets/{slot['selected_asset_id']}")
-    video_asset = client.get(
-        f"/api/v1/assets/{shot['approved_video_asset_id']}"
-    )
-    assert image_asset.status_code == 200
-    assert video_asset.status_code == 200
-    assert image_asset.json()["media_type"] == "image"
-    assert video_asset.json()["media_type"] == "video"
-    assert image_asset.json()["project_id"] == progress["project_id"]
-    assert video_asset.json()["project_id"] == progress["project_id"]
-
+    """多镜已汇合：每镜首帧槽 ready，且各有 image / video 素材和任务。"""
+    assert progress["status"] == "shots_approved"
+    assert progress["current_stage"] == "shots_approved"
+    assert progress["workflow_run"]["status"] == "shots_approved"
+    shots = progress["shots"]
+    assert len(shots) >= 2
+    assert {shot["status"] for shot in shots} == {"approved"}
     run_id = progress["workflow_run"]["id"]
-    assert _idempotency_keys(progress, "image")
-    assert _idempotency_keys(progress, "video")
-    assert all(
-        key.startswith(f"{run_id}:shot1:")
-        for key in (
-            _idempotency_keys(progress, "image")
-            + _idempotency_keys(progress, "video")
+    image_keys = _idempotency_keys(progress, "image")
+    video_keys = _idempotency_keys(progress, "video")
+    for shot in shots:
+        assert shot["approved_video_asset_id"]
+        number = shot["shot_number"]
+        assert f"{run_id}:shot{number}:image:gen0" in image_keys
+        assert f"{run_id}:shot{number}:video:gen0" in video_keys
+        slot = _first_frame(client, shot["id"])
+        image_asset = client.get(f"/api/v1/assets/{slot['selected_asset_id']}")
+        video_asset = client.get(
+            f"/api/v1/assets/{shot['approved_video_asset_id']}"
         )
-    )
+        assert image_asset.status_code == 200
+        assert video_asset.status_code == 200
+        assert image_asset.json()["media_type"] == "image"
+        assert video_asset.json()["media_type"] == "video"
+        assert image_asset.json()["project_id"] == progress["project_id"]
+        assert video_asset.json()["project_id"] == progress["project_id"]
     assert {
         item["status"]
         for item in progress["artifacts"]
         if item["artifact_type"] in CONTENT_TYPES
         and item["status"] != "superseded"
     } == {"approved"}
+
+
+def _media_keys(run_id: str, kind: str, generation: int = 0) -> list[str]:
+    return [
+        f"{run_id}:shot{number}:{kind}:gen{generation}"
+        for number in (1, 2)
+    ]
 
 
 def test_create_project():
@@ -168,7 +170,7 @@ def test_create_project():
         assert get_response.status_code == 200
 
 
-def test_happy_path_reaches_shot_approved():
+def test_happy_path_reaches_shots_approved():
     app = create_app()
     with TestClient(app) as client:
         project = _create_project(client, "Happy")
@@ -199,34 +201,38 @@ def test_happy_path_reaches_shot_approved():
         assert waiting["current_stage"] == "await_shot_review"
         assert _event_count(waiting["events"], "content_approved") == 1
         assert _event_count(waiting["events"], "shot_approved") == 0
-        assert waiting["shots"][0]["status"] == "awaiting_review"
-        assert _idempotency_keys(waiting, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
-        assert _idempotency_keys(waiting, "video") == [
-            f"{run_id}:shot1:video:gen0"
-        ]
-
-        approved = client.post(
-            f"/api/v1/projects/{project_id}/shot-reviews",
-            json={
-                "decision": "approve",
-                "comment": "镜头通过",
-                "shot_id": waiting["shots"][0]["id"],
-            },
+        assert _event_count(waiting["events"], "shots_approved") == 0
+        assert len(waiting["shots"]) >= 2
+        assert {shot["status"] for shot in waiting["shots"]} == {
+            "awaiting_review"
+        }
+        assert _idempotency_keys(waiting, "image") == _media_keys(
+            run_id, "image"
         )
-        assert approved.status_code == 200
+        assert _idempotency_keys(waiting, "video") == _media_keys(
+            run_id, "video"
+        )
+
+        for shot in waiting["shots"]:
+            approved = client.post(
+                f"/api/v1/projects/{project_id}/shot-reviews",
+                json={
+                    "decision": "approve",
+                    "comment": "镜头通过",
+                    "shot_id": shot["id"],
+                },
+            )
+            assert approved.status_code == 200
 
         completed_body = _progress(client, project_id)
         _assert_media_bundle(client, completed_body)
-        assert completed_body["shots"][0]["status"] == "approved"
         assert _generation_job_count() > jobs_before
-        assert _idempotency_keys(completed_body, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
-        assert _idempotency_keys(completed_body, "video") == [
-            f"{run_id}:shot1:video:gen0"
-        ]
+        assert _idempotency_keys(completed_body, "image") == _media_keys(
+            run_id, "image"
+        )
+        assert _idempotency_keys(completed_body, "video") == _media_keys(
+            run_id, "video"
+        )
 
         artifacts = client.get(f"/api/v1/projects/{project_id}/artifacts")
         assert artifacts.status_code == 200
@@ -257,15 +263,19 @@ def test_happy_path_reaches_shot_approved():
             "content_ready",
             "content_review_approved",
             "content_approved",
-            "shot_materialized",
+            "shots_materialized",
             "image_job_submitted",
             "video_job_submitted",
             "shot_approved",
+            "shots_approved",
         } <= {event["event_type"] for event in events}
+        shot_count = len(completed_body["shots"])
         assert _event_count(events, "content_approved") == 1
-        assert _event_count(events, "shot_approved") == 1
-        assert _event_count(events, "image_job_submitted") == 1
-        assert _event_count(events, "video_job_submitted") == 1
+        assert _event_count(events, "shots_materialized") == 1
+        assert _event_count(events, "shot_approved") == shot_count
+        assert _event_count(events, "shots_approved") == 1
+        assert _event_count(events, "image_job_submitted") == shot_count
+        assert _event_count(events, "video_job_submitted") == shot_count
         assert _event_count(events, "image_job_reused") == 0
         assert _event_count(events, "video_job_reused") == 0
         assert "completed" not in {event["event_type"] for event in events}
@@ -286,10 +296,10 @@ def test_happy_path_reaches_shot_approved():
         ]
         assert len(content_decisions) == 1
         assert str(content_decisions[0].target_id) == storyboard["id"]
-        assert len(shot_decisions) == 1
-        assert str(shot_decisions[0].target_id) == (
-            completed_body["shots"][0]["id"]
-        )
+        assert len(shot_decisions) == len(completed_body["shots"])
+        assert {str(item.target_id) for item in shot_decisions} == {
+            shot["id"] for shot in completed_body["shots"]
+        }
 
 
 def test_reject_requires_redo_from():
@@ -638,13 +648,20 @@ def test_shot_asset_reads_and_shot_review_approve():
         _approve_content(client, project_id)
         waiting = client.get(f"/api/v1/projects/{project_id}/progress").json()
         assert waiting["status"] == "awaiting_shot_review"
-        assert len(waiting["shots"]) == 1
-        shot_id = waiting["shots"][0]["id"]
-        assert waiting["shots"][0]["status"] == "awaiting_review"
+        assert len(waiting["shots"]) >= 2
+        shot_id = _shot_by_number(waiting, 1)["id"]
+        assert _shot_by_number(waiting, 1)["status"] == "awaiting_review"
+        assert _shot_by_number(waiting, 2)["status"] == "awaiting_review"
 
         shots = client.get(f"/api/v1/projects/{project_id}/shots")
         assert shots.status_code == 200
-        assert [item["id"] for item in shots.json()] == [shot_id]
+        assert [item["id"] for item in shots.json()] == [
+            shot["id"] for shot in waiting["shots"]
+        ]
+        second_id = _shot_by_number(waiting, 2)["id"]
+        second = client.get(f"/api/v1/shots/{second_id}")
+        assert second.status_code == 200
+        assert second.json()["shot_number"] == 2
 
         shot = client.get(f"/api/v1/shots/{shot_id}")
         assert shot.status_code == 200
@@ -677,30 +694,50 @@ def test_shot_asset_reads_and_shot_review_approve():
         assert approved.json()["decision"] == "approve"
         assert approved.json()["comment"] == "镜头通过"
 
+        midway = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert midway["status"] == "awaiting_shot_review"
+        assert _shot_by_number(midway, 1)["status"] == "approved"
+        assert _shot_by_number(midway, 2)["status"] == "awaiting_review"
+        for shot in midway["shots"]:
+            if shot["status"] != "awaiting_review":
+                continue
+            other = client.post(
+                f"/api/v1/projects/{project_id}/shot-reviews",
+                json={
+                    "decision": "approve",
+                    "comment": None,
+                    "shot_id": shot["id"],
+                },
+            )
+            assert other.status_code == 200
+
         completed = client.get(f"/api/v1/projects/{project_id}/progress").json()
-        assert completed["status"] == "shot_approved"
-        assert completed["current_stage"] == "shot_approved"
-        assert completed["workflow_run"]["status"] == "shot_approved"
+        assert completed["status"] == "shots_approved"
+        assert completed["current_stage"] == "shots_approved"
+        assert completed["workflow_run"]["status"] == "shots_approved"
         job_types = {job["job_type"] for job in completed["generation_jobs"]}
         assert {"image", "video"} <= job_types
-        assert completed["shots"][0]["status"] == "approved"
-        video_asset_id = completed["shots"][0]["approved_video_asset_id"]
+        assert {shot["status"] for shot in completed["shots"]} == {"approved"}
+        video_asset_id = _shot_by_number(completed, 1)["approved_video_asset_id"]
         assert video_asset_id
         video_asset = client.get(f"/api/v1/assets/{video_asset_id}")
         assert video_asset.status_code == 200
         assert video_asset.json()["media_type"] == "video"
 
         with SessionLocal() as session:
-            decision = session.scalar(
-                select(ReviewDecision).where(
-                    ReviewDecision.workflow_run_id
-                    == uuid.UUID(approved.json()["workflow_run_id"]),
-                    ReviewDecision.target_type == "shot",
+            decisions = list(
+                session.scalars(
+                    select(ReviewDecision).where(
+                        ReviewDecision.workflow_run_id
+                        == uuid.UUID(approved.json()["workflow_run_id"]),
+                        ReviewDecision.target_type == "shot",
+                    )
                 )
             )
-        assert decision is not None
-        assert str(decision.target_id) == shot_id
-        assert decision.decision.value == "approve"
+        assert {str(item.target_id) for item in decisions} == {
+            shot["id"] for shot in completed["shots"]
+        }
+        assert all(item.decision.value == "approve" for item in decisions)
 
 
 def test_reject_video_keeps_first_frame_then_approves():
@@ -709,14 +746,12 @@ def test_reject_video_keeps_first_frame_then_approves():
         project_id = _run_to_shot_review(client, "RejectVideo")
         waiting = _progress(client, project_id)
         run_id = waiting["workflow_run"]["id"]
-        shot_id = waiting["shots"][0]["id"]
+        shot_id = _shot_by_number(waiting, 1)["id"]
+        other_id = _shot_by_number(waiting, 2)["id"]
         first_frame_id = _first_frame(client, shot_id)["selected_asset_id"]
-        assert _idempotency_keys(waiting, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
-        assert _idempotency_keys(waiting, "video") == [
-            f"{run_id}:shot1:video:gen0"
-        ]
+        other_frame_id = _first_frame(client, other_id)["selected_asset_id"]
+        assert _idempotency_keys(waiting, "image") == _media_keys(run_id, "image")
+        assert _idempotency_keys(waiting, "video") == _media_keys(run_id, "video")
 
         rejected = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
@@ -732,19 +767,48 @@ def test_reject_video_keeps_first_frame_then_approves():
         retried = _progress(client, project_id)
         assert retried["status"] == "awaiting_shot_review"
         assert retried["current_stage"] == "await_shot_review"
+        assert _shot_by_number(retried, 1)["status"] == "awaiting_review"
+        assert _shot_by_number(retried, 2)["status"] == "awaiting_review"
         assert _first_frame(client, shot_id)["selected_asset_id"] == (
             first_frame_id
         )
-        assert _idempotency_keys(retried, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
+        assert _first_frame(client, other_id)["selected_asset_id"] == (
+            other_frame_id
+        )
+        assert _idempotency_keys(retried, "image") == _media_keys(run_id, "image")
         assert _idempotency_keys(retried, "video") == [
             f"{run_id}:shot1:video:gen0",
             f"{run_id}:shot1:video:gen1",
+            f"{run_id}:shot2:video:gen0",
         ]
-        assert _event_count(retried["events"], "image_job_submitted") == 1
-        assert _event_count(retried["events"], "video_job_submitted") == 2
+        assert _event_count(retried["events"], "image_job_submitted") == 2
+        assert _event_count(retried["events"], "video_job_submitted") == 3
         assert _event_count(retried["events"], "shot_rejected") == 1
+
+        approved_other = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": other_id,
+            },
+        )
+        assert approved_other.status_code == 200
+        after_other = _progress(client, project_id)
+        assert after_other["status"] == "awaiting_shot_review"
+        assert _shot_by_number(after_other, 2)["status"] == "approved"
+        assert _shot_by_number(after_other, 1)["status"] == "awaiting_review"
+        assert _first_frame(client, shot_id)["selected_asset_id"] == (
+            first_frame_id
+        )
+        assert _first_frame(client, other_id)["selected_asset_id"] == (
+            other_frame_id
+        )
+        assert _idempotency_keys(after_other, "video") == [
+            f"{run_id}:shot1:video:gen0",
+            f"{run_id}:shot1:video:gen1",
+            f"{run_id}:shot2:video:gen0",
+        ]
 
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
@@ -766,7 +830,7 @@ def test_reject_video_keeps_first_frame_then_approves():
             if job["idempotency_key"] == f"{run_id}:shot1:video:gen1"
         )
         video_asset = client.get(
-            f"/api/v1/assets/{completed['shots'][0]['approved_video_asset_id']}"
+            f"/api/v1/assets/{_shot_by_number(completed, 1)['approved_video_asset_id']}"
         )
         assert video_asset.status_code == 200
         assert video_asset.json()["created_by_job_id"] == video_job["id"]
@@ -779,8 +843,10 @@ def test_reject_first_frame_regenerates_image_and_video_then_approves():
         project_id = _run_to_shot_review(client, "RejectFrame")
         waiting = _progress(client, project_id)
         run_id = waiting["workflow_run"]["id"]
-        shot_id = waiting["shots"][0]["id"]
+        shot_id = _shot_by_number(waiting, 1)["id"]
+        other_id = _shot_by_number(waiting, 2)["id"]
         original_frame_id = _first_frame(client, shot_id)["selected_asset_id"]
+        other_frame_id = _first_frame(client, other_id)["selected_asset_id"]
 
         rejected = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
@@ -795,17 +861,23 @@ def test_reject_first_frame_regenerates_image_and_video_then_approves():
 
         retried = _progress(client, project_id)
         assert retried["status"] == "awaiting_shot_review"
-        assert len(retried["shots"]) == 1
-        assert retried["shots"][0]["id"] == shot_id
+        assert len(retried["shots"]) >= 2
+        assert _shot_by_number(retried, 1)["id"] == shot_id
+        assert _shot_by_number(retried, 2)["status"] == "awaiting_review"
         new_frame_id = _first_frame(client, shot_id)["selected_asset_id"]
         assert new_frame_id != original_frame_id
+        assert _first_frame(client, other_id)["selected_asset_id"] == (
+            other_frame_id
+        )
         assert _idempotency_keys(retried, "image") == [
             f"{run_id}:shot1:image:gen0",
             f"{run_id}:shot1:image:gen1",
+            f"{run_id}:shot2:image:gen0",
         ]
         assert _idempotency_keys(retried, "video") == [
             f"{run_id}:shot1:video:gen0",
             f"{run_id}:shot1:video:gen1",
+            f"{run_id}:shot2:video:gen0",
         ]
         image_job = next(
             job
@@ -816,8 +888,26 @@ def test_reject_first_frame_regenerates_image_and_video_then_approves():
         assert image_asset.status_code == 200
         assert image_asset.json()["created_by_job_id"] == image_job["id"]
         assert image_asset.json()["media_type"] == "image"
-        assert _event_count(retried["events"], "image_job_submitted") == 2
-        assert _event_count(retried["events"], "video_job_submitted") == 2
+        assert _event_count(retried["events"], "image_job_submitted") == 3
+        assert _event_count(retried["events"], "video_job_submitted") == 3
+
+        approved_other = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": other_id,
+            },
+        )
+        assert approved_other.status_code == 200
+        after_other = _progress(client, project_id)
+        assert after_other["status"] == "awaiting_shot_review"
+        assert _shot_by_number(after_other, 2)["status"] == "approved"
+        assert _shot_by_number(after_other, 1)["status"] == "awaiting_review"
+        assert _first_frame(client, other_id)["selected_asset_id"] == (
+            other_frame_id
+        )
+        assert _first_frame(client, shot_id)["selected_asset_id"] == new_frame_id
 
         approved = client.post(
             f"/api/v1/projects/{project_id}/shot-reviews",
@@ -836,7 +926,7 @@ def test_reject_first_frame_regenerates_image_and_video_then_approves():
             if job["idempotency_key"] == f"{run_id}:shot1:video:gen1"
         )
         video_asset = client.get(
-            f"/api/v1/assets/{completed['shots'][0]['approved_video_asset_id']}"
+            f"/api/v1/assets/{_shot_by_number(completed, 1)['approved_video_asset_id']}"
         )
         assert video_asset.json()["created_by_job_id"] == video_job["id"]
         assert _first_frame(client, shot_id)["selected_asset_id"] == new_frame_id
@@ -848,31 +938,34 @@ def test_restart_resumes_shot_review_with_new_app():
         project_id = _run_to_shot_review(first_client, "ShotRestart")
         waiting = _progress(first_client, project_id)
         run_id = waiting["workflow_run"]["id"]
-        shot_id = waiting["shots"][0]["id"]
+        shot_ids = [shot["id"] for shot in waiting["shots"]]
+        shot_id = _shot_by_number(waiting, 1)["id"]
         first_frame_id = _first_frame(first_client, shot_id)["selected_asset_id"]
         assert waiting["status"] == "awaiting_shot_review"
+        assert len(shot_ids) >= 2
 
     second_app = create_app()
     with TestClient(second_app) as second_client:
         still_waiting = _progress(second_client, project_id)
         assert still_waiting["status"] == "awaiting_shot_review"
         assert still_waiting["workflow_run"]["id"] == run_id
-        assert _idempotency_keys(still_waiting, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
-        assert _idempotency_keys(still_waiting, "video") == [
-            f"{run_id}:shot1:video:gen0"
-        ]
-
-        review = second_client.post(
-            f"/api/v1/projects/{project_id}/shot-reviews",
-            json={
-                "decision": "approve",
-                "comment": None,
-                "shot_id": shot_id,
-            },
+        assert _idempotency_keys(still_waiting, "image") == _media_keys(
+            run_id, "image"
         )
-        assert review.status_code == 200
+        assert _idempotency_keys(still_waiting, "video") == _media_keys(
+            run_id, "video"
+        )
+
+        for pending_id in shot_ids:
+            review = second_client.post(
+                f"/api/v1/projects/{project_id}/shot-reviews",
+                json={
+                    "decision": "approve",
+                    "comment": None,
+                    "shot_id": pending_id,
+                },
+            )
+            assert review.status_code == 200
 
         completed = _progress(second_client, project_id)
         _assert_media_bundle(second_client, completed)
@@ -880,14 +973,18 @@ def test_restart_resumes_shot_review_with_new_app():
         assert _first_frame(second_client, shot_id)["selected_asset_id"] == (
             first_frame_id
         )
-        assert _idempotency_keys(completed, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
-        assert _idempotency_keys(completed, "video") == [
-            f"{run_id}:shot1:video:gen0"
-        ]
-        assert _event_count(completed["events"], "image_job_submitted") == 1
-        assert _event_count(completed["events"], "video_job_submitted") == 1
+        assert _idempotency_keys(completed, "image") == _media_keys(
+            run_id, "image"
+        )
+        assert _idempotency_keys(completed, "video") == _media_keys(
+            run_id, "video"
+        )
+        assert _event_count(completed["events"], "image_job_submitted") == len(
+            shot_ids
+        )
+        assert _event_count(completed["events"], "video_job_submitted") == len(
+            shot_ids
+        )
         assert _event_count(completed["events"], "image_job_reused") == 0
         assert _event_count(completed["events"], "video_job_reused") == 0
 
@@ -901,39 +998,32 @@ def test_image_and_video_submit_idempotency_keys_are_unique():
         jobs = progress["generation_jobs"]
         keys = [job["idempotency_key"] for job in jobs]
         assert len(keys) == len(set(keys))
-        assert _idempotency_keys(progress, "image") == [
-            f"{run_id}:shot1:image:gen0"
-        ]
-        assert _idempotency_keys(progress, "video") == [
-            f"{run_id}:shot1:video:gen0"
-        ]
+        assert len(progress["shots"]) >= 2
+        assert _idempotency_keys(progress, "image") == _media_keys(
+            run_id, "image"
+        )
+        assert _idempotency_keys(progress, "video") == _media_keys(
+            run_id, "video"
+        )
         assert all(job["status"] == "succeeded" for job in jobs)
         events = progress["events"]
-        assert _event_count(events, "shot_materialized") == 1
-        assert _event_count(events, "image_job_submitted") == 1
-        assert _event_count(events, "video_job_submitted") == 1
+        assert _event_count(events, "shots_materialized") == 1
+        assert _event_count(events, "image_job_submitted") == 2
+        assert _event_count(events, "video_job_submitted") == 2
         assert _event_count(events, "image_job_reused") == 0
         assert _event_count(events, "video_job_reused") == 0
 
-        image_job_id = next(
-            job["id"] for job in jobs if job["job_type"] == "image"
-        )
-        video_job_id = next(
-            job["id"] for job in jobs if job["job_type"] == "video"
-        )
-        image_job = client.get(f"/api/v1/generation-jobs/{image_job_id}")
-        video_job = client.get(f"/api/v1/generation-jobs/{video_job_id}")
-        assert image_job.status_code == 200
-        assert video_job.status_code == 200
-        assert image_job.json()["idempotency_key"] == (
-            f"{run_id}:shot1:image:gen0"
-        )
-        assert video_job.json()["idempotency_key"] == (
-            f"{run_id}:shot1:video:gen0"
-        )
+        for number in (1, 2):
+            for kind in ("image", "video"):
+                key = f"{run_id}:shot{number}:{kind}:gen0"
+                job_id = next(
+                    job["id"] for job in jobs if job["idempotency_key"] == key
+                )
+                body = client.get(f"/api/v1/generation-jobs/{job_id}")
+                assert body.status_code == 200
+                assert body.json()["idempotency_key"] == key
 
 
-@pytest.mark.media
 def _shot_by_number(progress: dict, shot_number: int) -> dict:
     return next(
         item for item in progress["shots"] if item["shot_number"] == shot_number
@@ -1269,7 +1359,110 @@ def test_failed_shot_retry_reenters_media_chain(monkeypatch):
         assert {item["status"] for item in completed["shots"]} == {"approved"}
 
 
-def test_real_media_reaches_shot_approved():
+def test_media_max_concurrency_one_still_reaches_shots_approved(monkeypatch):
+    """MEDIA_MAX_CONCURRENCY=1 时两镜仍能汇合，且提交不会超过 1 路。"""
+    from ai_video.config import get_settings
+    from ai_video.media.concurrency import (
+        MediaConcurrencyGate,
+        get_media_concurrency_gate,
+        reset_media_concurrency_gate,
+    )
+
+    reset_media_concurrency_gate()
+    base = get_settings()
+    monkeypatch.setattr(
+        "ai_video.media.concurrency.get_settings",
+        lambda: base.model_copy(update={"media_max_concurrency": 1}),
+    )
+    gate = get_media_concurrency_gate()
+    assert gate.limit == 1
+    observed = {"current": 0, "max": 0}
+    lock = threading.Lock()
+    real_enter = MediaConcurrencyGate.__enter__
+    real_exit = MediaConcurrencyGate.__exit__
+
+    def tracking_enter(self):
+        real_enter(self)
+        with lock:
+            observed["current"] += 1
+            observed["max"] = max(observed["max"], observed["current"])
+        return self
+
+    def tracking_exit(self, *args):
+        try:
+            return real_exit(self, *args)
+        finally:
+            with lock:
+                observed["current"] -= 1
+
+    monkeypatch.setattr(MediaConcurrencyGate, "__enter__", tracking_enter)
+    monkeypatch.setattr(MediaConcurrencyGate, "__exit__", tracking_exit)
+    try:
+        app = create_app()
+        with TestClient(app) as client:
+            project_id = _run_to_shot_review(client, "ConcurrencyOne")
+            waiting = _progress(client, project_id)
+            assert len(waiting["shots"]) >= 2
+            for shot in waiting["shots"]:
+                approved = _approve_shot(client, project_id, shot["id"])
+                assert approved.status_code == 200
+            _assert_media_bundle(client, _progress(client, project_id))
+        assert observed["max"] == 1
+        assert observed["current"] == 0
+    finally:
+        reset_media_concurrency_gate()
+
+
+def test_storyboard_over_max_shots_truncates(monkeypatch):
+    """分镜超过 8 镜时只物化 8 镜，并记下 shots_truncated。"""
+    from ai_video.agents.runtime import run_content_step as original
+
+    def wrapped(**kwargs):
+        content = original(**kwargs)
+        if kwargs.get("role") == "storyboard":
+            content = dict(content)
+            content["shots"] = [
+                {
+                    "shot_number": index,
+                    "duration_seconds": 3.0,
+                    "visual_description": f"镜头{index}",
+                    "dialogue_ref": None,
+                }
+                for index in range(1, 10)
+            ]
+        return content
+
+    monkeypatch.setattr("ai_video.workflow.nodes.run_content_step", wrapped)
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "Truncate")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert [shot["shot_number"] for shot in waiting["shots"]] == list(
+            range(1, 9)
+        )
+        truncated = [
+            event
+            for event in waiting["events"]
+            if event["event_type"] == "shots_truncated"
+        ]
+        assert len(truncated) == 1
+        assert truncated[0]["payload_json"]["original_count"] == 9
+        assert truncated[0]["payload_json"]["kept_count"] == 8
+        keys = _idempotency_keys(waiting, "image") + _idempotency_keys(
+            waiting, "video"
+        )
+        assert len(_idempotency_keys(waiting, "image")) == 8
+        assert len(_idempotency_keys(waiting, "video")) == 8
+        assert all(":shot9:" not in key for key in keys)
+        run_id = waiting["workflow_run"]["id"]
+        assert f"{run_id}:shot8:image:gen0" in keys
+        assert f"{run_id}:shot8:video:gen0" in keys
+
+
+@pytest.mark.media
+def test_real_media_reaches_shots_approved():
     if os.environ.get("MEDIA_MODE", "mock") != "real":
         pytest.skip(
             "默认跳过真媒体。设置 MEDIA_MODE=real 且配置 IMAGE_* / VIDEO_* 后再运行。"
@@ -1290,14 +1483,16 @@ def test_real_media_reaches_shot_approved():
     app = create_app()
     with TestClient(app) as client:
         project_id = _run_to_shot_review(client, "RealMedia")
-        shot_id = _progress(client, project_id)["shots"][0]["id"]
-        approved = client.post(
-            f"/api/v1/projects/{project_id}/shot-reviews",
-            json={
-                "decision": "approve",
-                "comment": None,
-                "shot_id": shot_id,
-            },
-        )
-        assert approved.status_code == 200
+        waiting = _progress(client, project_id)
+        assert len(waiting["shots"]) >= 2
+        for shot in waiting["shots"]:
+            approved = client.post(
+                f"/api/v1/projects/{project_id}/shot-reviews",
+                json={
+                    "decision": "approve",
+                    "comment": None,
+                    "shot_id": shot["id"],
+                },
+            )
+            assert approved.status_code == 200
         _assert_media_bundle(client, _progress(client, project_id))
