@@ -30,6 +30,10 @@ class GraphState(TypedDict):
     shot_revision_note: NotRequired[str | None]
     shot_failed: NotRequired[bool]
     shot_failure_reason: NotRequired[str]
+    # 父图重试入口。只在 prepare_shot_retry 使用，避免和分支局部字段抢通道。
+    retry_shot_id: NotRequired[str]
+    retry_shot_number: NotRequired[int]
+    retry_media_generation: NotRequired[int]
 
 
 class ShotBranchOutput(TypedDict):

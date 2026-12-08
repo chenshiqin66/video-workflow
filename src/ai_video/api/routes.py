@@ -35,6 +35,8 @@ from ai_video.domain.schemas import (
 )
 from ai_video.domain.services import (
     ActiveRunExistsError,
+    TERMINAL_RUN_STATUSES,
+    append_event,
     build_progress,
     create_project,
     create_review,
@@ -46,6 +48,8 @@ from ai_video.domain.services import (
     list_artifacts,
     list_shots_for_project,
     mark_run_failed,
+    mark_shot_status,
+    set_run_stage,
     start_run,
 )
 
@@ -234,6 +238,116 @@ def _review_response(review, workflow_run_id: uuid.UUID) -> dict[str, str | None
     }
 
 
+def _graph_config(thread_id: str) -> dict[str, Any]:
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def _same_shot_id(raw: object, shot_id: uuid.UUID) -> bool:
+    """interrupt 里的 shot_id 可能是带横线或不带横线的字符串。"""
+    if isinstance(raw, uuid.UUID):
+        return raw == shot_id
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip()
+    if not text:
+        return False
+    try:
+        return uuid.UUID(text) == shot_id
+    except ValueError:
+        return False
+
+
+def _dedupe_interrupts(items) -> tuple:
+    seen: set[str] = set()
+    unique = []
+    for item in items:
+        item_id = str(getattr(item, "id", "") or "")
+        if not item_id or item_id in seen:
+            continue
+        seen.add(item_id)
+        unique.append(item)
+    return tuple(unique)
+
+
+def _task_interrupts(task) -> tuple:
+    found = list(getattr(task, "interrupts", ()) or ())
+    nested = getattr(task, "state", None)
+    nested_tasks = tuple(getattr(nested, "tasks", ()) or ())
+    if nested_tasks:
+        for child in nested_tasks:
+            if getattr(child, "result", None) is not None:
+                continue
+            found.extend(_task_interrupts(child))
+    elif nested is not None:
+        found.extend(tuple(getattr(nested, "interrupts", ()) or ()))
+    return tuple(found)
+
+
+def _pending_interrupts(snapshot) -> tuple:
+    """仍待回答的 interrupt。
+
+    已完成任务的 interrupt 在旧版本里会留在 snapshot.interrupts。
+    以 result is None 的 task 为准；父任务没带上子图 interrupt 时再看 snapshot。
+    """
+    tasks = tuple(getattr(snapshot, "tasks", ()) or ())
+    if tasks:
+        pending = tuple(
+            item
+            for task in tasks
+            if getattr(task, "result", None) is None
+            for item in _task_interrupts(task)
+        )
+        if pending:
+            return _dedupe_interrupts(pending)
+    return _dedupe_interrupts(tuple(getattr(snapshot, "interrupts", ()) or ()))
+
+
+def _matching_shot_interrupt(graph, thread_id: str, shot_id: uuid.UUID):
+    snapshot = graph.get_state(_graph_config(thread_id), subgraphs=True)
+    for item in _pending_interrupts(snapshot):
+        value = getattr(item, "value", None)
+        if isinstance(value, dict) and _same_shot_id(value.get("shot_id"), shot_id):
+            return item
+    return None
+
+
+def _shot_review_payload(payload: ShotReviewCreate) -> dict[str, Any]:
+    return {
+        "decision": payload.decision.value,
+        "comment": payload.comment,
+        "redo_from": payload.redo_from,
+    }
+
+
+def _latest_run(session: Session, project_id: uuid.UUID) -> WorkflowRun | None:
+    return session.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.project_id == project_id)
+        .order_by(WorkflowRun.started_at.desc(), WorkflowRun.id.desc())
+        .limit(1)
+    )
+
+
+def _next_media_generation(
+    session: Session, run_id: uuid.UUID, shot_number: int
+) -> int:
+    marker = f":shot{shot_number}:"
+    highest = -1
+    keys = session.scalars(
+        select(GenerationJob.idempotency_key).where(
+            GenerationJob.workflow_run_id == run_id
+        )
+    )
+    for key in keys:
+        text = str(key)
+        if marker not in text:
+            continue
+        _head, separator, tail = text.rpartition(":gen")
+        if separator and tail.isdigit():
+            highest = max(highest, int(tail))
+    return highest + 1
+
+
 @router.get(
     "/projects/{project_id}/shots",
     response_model=list[ShotRead],
@@ -283,39 +397,41 @@ def post_shot_review(
     session: SessionDep,
     graph: GraphDep,
 ):
-    """仅在镜头审关口恢复图，并记下 target_type=shot 的审核决定。"""
-    _project_or_404(session, project_id)
-    run = get_active_run(session, project_id)
-    if run is None or run.status != WorkflowRunStatus.AWAITING_SHOT_REVIEW:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="项目当前不处于等待镜头审核状态",
-        )
+    """按 shot_id 恢复对应 interrupt，并记下 target_id 就是这支镜头。
 
-    shot = next(
-        (
-            item
-            for item in list_shots_for_project(session, project_id)
-            if item.status == ShotStatus.AWAITING_REVIEW
-        ),
-        None,
-    )
-    if shot is None:
+    关口看镜头行，而不是只看 run.status。并行分支可能已经把镜头写成
+    awaiting_review，运行行却还停在 running。
+    """
+    _project_or_404(session, project_id)
+    shot = get_shot(session, payload.shot_id)
+    if (
+        shot is None
+        or shot.project_id != project_id
+        or shot.status != ShotStatus.AWAITING_REVIEW
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="没有可审核的镜头",
         )
 
+    run = get_active_run(session, project_id)
+    if run is None or run.status in TERMINAL_RUN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目当前不处于可恢复的镜头审核",
+        )
+
+    match = _matching_shot_interrupt(graph, run.thread_id, shot.id)
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="没有与该镜头匹配的待恢复中断",
+        )
+
     try:
         graph.invoke(
-            Command(
-                resume={
-                    "decision": payload.decision.value,
-                    "comment": payload.comment,
-                    "redo_from": payload.redo_from,
-                }
-            ),
-            config={"configurable": {"thread_id": run.thread_id}},
+            Command(resume={match.id: _shot_review_payload(payload)}),
+            config=_graph_config(run.thread_id),
         )
     except Exception as error:
         _persist_graph_failure(
@@ -337,6 +453,91 @@ def post_shot_review(
     )
     session.commit()
     return _review_response(review, run.id)
+
+
+@router.post("/shots/{shot_id}/retry")
+def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
+    """只重试已汇合的 failed 镜。
+
+    父图在 partial_failed 时停在 END。直接 Send 子图会在 checkpoint
+    落盘前 interrupt，恢复时找不到这支镜头。这里先把运行改回 running，
+    再用 update_state 落到 prepare_shot_retry，由它只 Send 这一镜。
+    """
+    shot = get_shot(session, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    if shot.status != ShotStatus.FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="只有失败镜头可以重试",
+        )
+
+    run = _latest_run(session, shot.project_id)
+    if run is None or run.status != WorkflowRunStatus.PARTIAL_FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="失败镜头尚未汇合为部分失败，不能重试",
+        )
+
+    config = _graph_config(run.thread_id)
+    generation = _next_media_generation(session, run.id, shot.shot_number)
+    run_id = run.id
+    project_id = shot.project_id
+    shot_number = shot.shot_number
+
+    # join 在终态上是空操作；节点里的 _sync_run_status 也会跳过终态。
+    mark_shot_status(session, shot, ShotStatus.PENDING)
+    set_run_stage(
+        session,
+        run,
+        "ensure_first_frame_slot",
+        WorkflowRunStatus.RUNNING,
+    )
+    append_event(
+        session,
+        project_id=project_id,
+        workflow_run_id=run_id,
+        event_type="shot_retry_started",
+        payload_json={
+            "shot_id": str(shot_id),
+            "media_generation": generation,
+        },
+    )
+    session.commit()
+
+    try:
+        # as_node 会先写 fork checkpoint，再由条件边 Send 这一镜。
+        # 直接 Command(goto=Send) 时 interrupt 来不及落盘。
+        fork = graph.update_state(
+            config,
+            {
+                "retry_shot_id": str(shot_id),
+                "retry_shot_number": shot_number,
+                "retry_media_generation": generation,
+            },
+            as_node="prepare_shot_retry",
+        )
+        graph.invoke(None, fork)
+    except Exception as error:
+        _persist_graph_failure(
+            session,
+            run_id,
+            error,
+            operation="shot_retry",
+        )
+        raise _graph_failure_response(error) from error
+
+    session.expire_all()
+    shot = get_shot(session, shot_id)
+    run = session.get(WorkflowRun, run_id)
+    if shot is None or run is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    return {
+        "shot_id": str(shot.id),
+        "workflow_run_id": str(run.id),
+        "shot_status": shot.status.value,
+        "run_status": run.status.value,
+    }
 
 
 @router.get(

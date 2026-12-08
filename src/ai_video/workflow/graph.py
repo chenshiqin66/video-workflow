@@ -26,27 +26,82 @@ def make_checkpointer(
         yield checkpointer
 
 
+def build_shot_branch_send(
+    *,
+    project_id: str,
+    workflow_run_id: str,
+    storyboard_artifact_id: str,
+    shot_id: str,
+    shot_number: int,
+    media_generation: int = 0,
+) -> Send:
+    """构造单镜媒体子图入口。
+
+    retry 必须抬高 media_generation。从 gen0 重入会命中已经失败的幂等键，
+    submit 看到 FAILED Job 会立刻再次失败。
+    """
+    return Send(
+        "shot_branch",
+        {
+            "project_id": project_id,
+            "workflow_run_id": workflow_run_id,
+            "storyboard_artifact_id": storyboard_artifact_id,
+            "shot_id": shot_id,
+            "shot_number": shot_number,
+            "media_generations": {
+                "first_frame": media_generation,
+                "video": media_generation,
+            },
+        },
+    )
+
+
 def route_materialized_shots(state: GraphState) -> list[Send] | str:
     """只派发 materialize_all_shots 返回的 shot_ids。空列表结束，不进入汇合。"""
     shot_ids = state.get("shot_ids") or []
     if not shot_ids:
         return END
-    sends: list[Send] = []
-    for number, shot_id in enumerate(shot_ids, start=1):
-        sends.append(
-            Send(
-                "shot_branch",
-                {
-                    "project_id": state["project_id"],
-                    "workflow_run_id": state["workflow_run_id"],
-                    "storyboard_artifact_id": state.get("storyboard_artifact_id", ""),
-                    "shot_id": shot_id,
-                    "shot_number": number,
-                    "media_generations": {"first_frame": 0, "video": 0},
-                },
-            )
+    storyboard_artifact_id = state.get("storyboard_artifact_id", "")
+    return [
+        build_shot_branch_send(
+            project_id=state["project_id"],
+            workflow_run_id=state["workflow_run_id"],
+            storyboard_artifact_id=storyboard_artifact_id,
+            shot_id=shot_id,
+            shot_number=number,
         )
-    return sends
+        for number, shot_id in enumerate(shot_ids, start=1)
+    ]
+
+
+def prepare_shot_retry(state: GraphState) -> dict:
+    """失败镜重试的父图落点。节点本身不跑媒体。
+
+    从 END 直接 ``Command(goto=Send("shot_branch"))`` 时，子图会在本轮
+    ``after_tick`` 之前 interrupt，新 checkpoint 不会落盘，shot-reviews
+    随后找不到 interrupt。先 ``update_state(as_node="prepare_shot_retry")``
+    写下 fork，再 ``invoke(None)`` 执行条件边发出的 Send。
+    """
+    del state
+    return {}
+
+
+def route_shot_retry(state: GraphState) -> list[Send] | str:
+    """只重派一支失败镜头。缺重试字段时结束，避免把全部镜头再跑一遍。"""
+    shot_id = state.get("retry_shot_id")
+    shot_number = state.get("retry_shot_number")
+    if not shot_id or not shot_number:
+        return END
+    return [
+        build_shot_branch_send(
+            project_id=state["project_id"],
+            workflow_run_id=state["workflow_run_id"],
+            storyboard_artifact_id=state.get("storyboard_artifact_id", ""),
+            shot_id=str(shot_id),
+            shot_number=int(shot_number),
+            media_generation=int(state.get("retry_media_generation") or 0),
+        )
+    ]
 
 
 def _route_unless_failed(success_node: str) -> Callable[[GraphState], str]:
@@ -130,6 +185,7 @@ def build_graph(
     builder.add_node("await_content_review", nodes.await_content_review)
     builder.add_node("materialize_all_shots", nodes.materialize_all_shots)
     builder.add_node("shot_branch", _build_shot_branch(nodes))
+    builder.add_node("prepare_shot_retry", prepare_shot_retry)
     builder.add_node("join_shots", nodes.join_shots)
 
     builder.add_edge(START, "create_or_load_context")
@@ -146,5 +202,10 @@ def build_graph(
         ["shot_branch", END],
     )
     builder.add_edge("shot_branch", "join_shots")
+    builder.add_conditional_edges(
+        "prepare_shot_retry",
+        route_shot_retry,
+        ["shot_branch", END],
+    )
     builder.add_edge("join_shots", END)
     return builder.compile(checkpointer=checkpointer)

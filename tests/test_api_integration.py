@@ -8,7 +8,10 @@ from sqlalchemy import func, select
 
 from ai_video.api.main import create_app
 from ai_video.db import SessionLocal
-from ai_video.domain.models import GenerationJob, ReviewDecision
+from ai_video.domain.enums import WorkflowRunStatus
+from ai_video.domain.models import GenerationJob, ReviewDecision, WorkflowRun
+from ai_video.domain.services import set_run_stage
+from ai_video.media.providers.mock import MockMediaProvider
 
 
 CONTENT_TYPES = {
@@ -925,6 +928,198 @@ def test_image_and_video_submit_idempotency_keys_are_unique():
 
 
 @pytest.mark.media
+def _shot_by_number(progress: dict, shot_number: int) -> dict:
+    return next(
+        item for item in progress["shots"] if item["shot_number"] == shot_number
+    )
+
+
+def _shot_review_rows(run_id: str) -> list[ReviewDecision]:
+    with SessionLocal() as session:
+        return list(
+            session.scalars(
+                select(ReviewDecision).where(
+                    ReviewDecision.workflow_run_id == uuid.UUID(run_id),
+                    ReviewDecision.target_type == "shot",
+                )
+            )
+        )
+
+
+def _approve_shot(client: TestClient, project_id: str, shot_id: str):
+    return client.post(
+        f"/api/v1/projects/{project_id}/shot-reviews",
+        json={"decision": "approve", "comment": None, "shot_id": shot_id},
+    )
+
+
+class _FailSecondShotOnce(MockMediaProvider):
+    """第二镜的第一次生图失败，重试抬高 generation 后可以成功。"""
+
+    def __init__(self) -> None:
+        self._failed = False
+        self._fail_ids: set[str] = set()
+
+    def submit_image(self, *, prompt: str, output_path):
+        task_id = super().submit_image(prompt=prompt, output_path=output_path)
+        if "走向远方" in prompt and not self._failed:
+            self._failed = True
+            self._fail_ids.add(task_id)
+        return task_id
+
+    def poll(self, *, provider_task_id: str):
+        if provider_task_id in self._fail_ids:
+            return "failed"
+        return "succeeded"
+
+
+def test_shot_review_resumes_by_shot_id_and_progress_shows_shots_approved():
+    """两镜同时待审时必须按 shot_id 点名 interrupt，不能审到另一镜。
+
+    Run 被竞态写成 running 时，只要目标镜仍是 awaiting_review 就允许恢复。
+    """
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "ResumeByShot")
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        assert len(waiting["shots"]) >= 2
+        assert {item["status"] for item in waiting["shots"]} == {
+            "awaiting_review"
+        }
+        first = _shot_by_number(waiting, 1)
+        second = _shot_by_number(waiting, 2)
+
+        missing = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={
+                "decision": "approve",
+                "comment": None,
+                "shot_id": str(uuid.uuid4()),
+            },
+        )
+        assert missing.status_code == 409
+        assert _shot_review_rows(run_id) == []
+
+        approved_second = _approve_shot(client, project_id, second["id"])
+        assert approved_second.status_code == 200
+        assert approved_second.json()["workflow_run_id"] == run_id
+        decisions = _shot_review_rows(run_id)
+        assert len(decisions) == 1
+        assert str(decisions[0].target_id) == second["id"]
+
+        midway = _progress(client, project_id)
+        assert _shot_by_number(midway, 2)["status"] == "approved"
+        assert _shot_by_number(midway, 1)["status"] == "awaiting_review"
+        assert midway["status"] == "awaiting_shot_review"
+
+        repeated = _approve_shot(client, project_id, second["id"])
+        assert repeated.status_code == 409
+        assert len(_shot_review_rows(run_id)) == 1
+
+        with SessionLocal() as session, session.begin():
+            run = session.get(WorkflowRun, uuid.UUID(run_id))
+            set_run_stage(
+                session,
+                run,
+                "await_shot_review",
+                WorkflowRunStatus.RUNNING,
+            )
+
+        raced = _progress(client, project_id)
+        assert raced["status"] == "running"
+        assert _shot_by_number(raced, 1)["status"] == "awaiting_review"
+        approved_first = _approve_shot(client, project_id, first["id"])
+        assert approved_first.status_code == 200
+        finished_rows = _shot_review_rows(run_id)
+        assert {str(item.target_id) for item in finished_rows} == {
+            first["id"],
+            second["id"],
+        }
+
+        completed = _progress(client, project_id)
+        assert completed["status"] == "shots_approved"
+        assert completed["current_stage"] == "shots_approved"
+        assert completed["workflow_run"]["status"] == "shots_approved"
+        assert {item["status"] for item in completed["shots"]} == {"approved"}
+        assert _event_count(completed["events"], "shots_approved") == 1
+
+
+def test_failed_shot_retry_reenters_media_chain(monkeypatch):
+    """仅 failed 镜可重试；汇合前的失败镜不能重入，避免打断仍在待审的兄弟分支。"""
+    provider = _FailSecondShotOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_media_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "RetryShot")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        assert len(waiting["shots"]) >= 2
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert failed["status"] == "failed"
+        assert healthy["status"] == "awaiting_review"
+        assert waiting["status"] == "awaiting_shot_review"
+
+        too_early = client.post(f"/api/v1/shots/{failed['id']}/retry")
+        assert too_early.status_code == 409
+        assert _shot_by_number(_progress(client, project_id), 2)["status"] == (
+            "failed"
+        )
+
+        approved = _approve_shot(client, project_id, healthy["id"])
+        assert approved.status_code == 200
+        partial = _progress(client, project_id)
+        assert partial["status"] == "partial_failed"
+        assert partial["current_stage"] == "partial_failed"
+        assert partial["workflow_run"]["status"] == "partial_failed"
+        assert _shot_by_number(partial, 1)["status"] == "approved"
+        assert _shot_by_number(partial, 2)["status"] == "failed"
+        assert f"{run_id}:shot2:image:gen0" in _idempotency_keys(partial, "image")
+        assert f"{run_id}:shot2:video:gen0" not in _idempotency_keys(
+            partial, "video"
+        )
+
+        not_failed = client.post(f"/api/v1/shots/{healthy['id']}/retry")
+        assert not_failed.status_code == 409
+        missing = client.post(f"/api/v1/shots/{uuid.uuid4()}/retry")
+        assert missing.status_code == 404
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/retry")
+        assert retried.status_code == 200
+        assert retried.json()["shot_id"] == failed["id"]
+        assert retried.json()["workflow_run_id"] == run_id
+
+        again = _progress(client, project_id)
+        assert again["status"] == "awaiting_shot_review"
+        assert again["workflow_run"]["status"] == "awaiting_shot_review"
+        assert again["workflow_run"]["finished_at"] is None
+        assert again["status"] != "partial_failed"
+        assert _shot_by_number(again, 2)["status"] == "awaiting_review"
+        assert _shot_by_number(again, 1)["status"] == "approved"
+        assert f"{run_id}:shot2:image:gen1" in _idempotency_keys(again, "image")
+        assert f"{run_id}:shot2:video:gen1" in _idempotency_keys(again, "video")
+        assert _event_count(again["events"], "shot_retry_started") == 1
+
+        finished = _approve_shot(client, project_id, failed["id"])
+        assert finished.status_code == 200
+        assert str(
+            next(
+                item
+                for item in _shot_review_rows(run_id)
+                if str(item.target_id) == failed["id"]
+            ).target_id
+        ) == failed["id"]
+        completed = _progress(client, project_id)
+        assert completed["status"] == "shots_approved"
+        assert completed["current_stage"] == "shots_approved"
+        assert {item["status"] for item in completed["shots"]} == {"approved"}
+
+
 def test_real_media_reaches_shot_approved():
     if os.environ.get("MEDIA_MODE", "mock") != "real":
         pytest.skip(

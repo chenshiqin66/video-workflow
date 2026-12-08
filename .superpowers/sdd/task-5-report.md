@@ -1,33 +1,34 @@
-# Task 5 报告：工作流状态、媒体节点与主图重接
-
-## Status
-
-DONE
-
-## Commit
-
-见本任务提交：`feat: 主图续接单镜媒体闭环至 shot_approved`
+# 任务 5 报告：按 shot_id 恢复镜头审，并重试 failed 镜
 
 ## 做了什么
 
-- 内容 `approve` 在 `await_content_review` 内批准内容链，写 `content_review_approved` 与 `content_approved`，阶段改为 `materialize_shot_1`，状态保持 `RUNNING`，`Command(goto="materialize_shot_1")`。不再进入 `mark_content_approved`。
-- 主图卸下 `mark_content_approved → END`。媒体段线性接到 `await_shot_review`；`mark_shot_approved → END`。镜头审用 `ShotReviewCommand` 动态跳转。
-- `reject redo_from=video` 只递增 `media_generations["video"]`，从 `build_video_prompt` 重跑，首帧 Asset 与槽绑定保持不变。
-- `reject redo_from=first_frame` 同时递增 `first_frame` 与 `video`，从 `submit_image_job` 重跑图和视频。
-- `materialize_shot_1` 优先复用 state 里的 `shot_id`，否则按 `shot_number=1` 查找，避免无唯一约束时重放再插一行。
-- 图片/视频 Job 先提交事务再调用 Provider。`await_*` 对已 `succeeded` 的 Job 复用已有 Asset。同一 `WorkflowNodes` 复用一个 Provider 实例，让 submit 与 poll 共享进程内任务状态。
-- 默认仍走 `MEDIA_MODE=mock`。占位文件写在 `WorkflowNodes.storage_root` 下。
+- `POST /shot-reviews` 不再抓「任意一支待审镜头」。先看目标 `Shot` 行是不是 `awaiting_review`，运行不是终态（因此 run 被竞态写成 `running` 仍可审），再在 `result is None` 的 task 里用 UUID 字符串比对 `value.shot_id`，最后 `Command(resume={interrupt.id: payload})`。`ReviewDecision.target_id` 就是这个 `shot_id`。对不上 interrupt → 409，不写审核记录。
+- `POST /shots/{shot_id}/retry` 只接受 `failed`。镜头不存在 404，非 failed 409。
+- `progress` 已带每镜状态。两镜都通过后是 `shots_approved`；一镜失败并汇合后是 `partial_failed`。
+
+## retry 为什么不是直接 Send
+
+父图在 `partial_failed` 时停在 END。实测 `Command(goto=Send("shot_branch"))` 会把媒体链跑完并把镜头写成 `awaiting_review`，但子图在本轮 `after_tick` 之前就 `interrupt`，新 checkpoint 不会落盘，随后 shot-reviews 找不到 interrupt。
+
+子图编译时没有自己的 checkpointer，不能在 API 里单独 `invoke` 子图再指望父线程能恢复。
+
+选定路径：
+
+1. 把 Run/Project 从 `PARTIAL_FAILED` 改回 `running`，镜头改回 `pending`，并写 `shot_retry_started`。必须在进图之前做：`join_shots` 看见 `PARTIAL_FAILED` / `SHOTS_APPROVED` 会直接返回，`_sync_run_status` 也会跳过终态。
+2. `media_generation` 取该镜已有幂等键的最大 gen + 1。从 gen0 重入会命中已经 `FAILED` 的 Job，submit 立刻再次失败。
+3. `graph.update_state(..., as_node="prepare_shot_retry")` 先落 fork，条件边 `route_shot_retry` 只 `Send` 这一镜进现有 `shot_branch`（起点仍是 `ensure_first_frame_slot`）。然后 `graph.invoke(None, fork)`。
+4. 该镜重新走到 `await_shot_review`。再按 shot_id 通过后，`join_shots` 用后写覆盖先写的 `shot_results`，可以汇合成 `shots_approved`。
+
+汇合前（兄弟镜还停在 interrupt）直接 409。这个时候父图上的 goto 会被丢掉，不能安全地再 Send。
 
 ## 测试
 
-`pytest tests/test_workflow_unit.py -v`：9 passed。
+- `test_shot_review_resumes_by_shot_id_and_progress_shows_shots_approved`
+- `test_failed_shot_retry_reenters_media_chain`
+- 回归：内容/镜头关口 409、422、`test_one_shot_job_failure_joins_partial_failed`、workflow 单测与 fan-out resume 单测通过。
 
-覆盖：happy path 到 `shot_approved`（Shot、ready 槽、image+video Asset）；驳回 video 保留首帧；驳回 first_frame 图和视频代际都增加；`materialize_shot_1` 重放不新增 Shot；同一代 `submit_image_job` / `await_image_job` 不新增 Job 或 Asset。内容 `redo_from=story` 之后批准会进入镜头审，而不是停在 `content_approved`。
+## 交给任务 6 的缺口
 
-## 自审
+`tests/test_api_integration.py` 里 6 个旧用例仍按「只有第 1 镜、终态 `shot_approved`」断言。mock 分镜本来就是 2 镜，主图也已经 fan-out，这些失败在本任务之前就会出现，不是这次 resume 改坏的。完整 DoD 仍属于任务 6。
 
-- `create_shot` 仍无 `(project_id, shot_number)` 唯一约束。单线程重放安全，并发物化仍可能插入第二支 shot 1。
-- `mark_content_approved` 方法还在，直接调用仍会写成 `CONTENT_APPROVED` 终态。图上已断开。
-- `tests/test_api_integration.py` 仍断言批准后停在 `content_approved`。那是任务 7，本任务没有改它。
-- `HttpMediaProvider.poll` 只读实例内存，不会再次请求 HTTP。换一个 `WorkflowNodes` 或进程重启后，poll 对未知 task 返回 `failed`，await 会把 Run 打成 `FAILED`。`running` 不会在节点里等待，直接报错。
-- 内容已通过只体现在事件上。媒体阶段 `project.status` 是 `running` 或 `awaiting_shot_review`，只看状态枚举分不出「内容关已过」。
+另外：`partial_failed` 不在活动运行里，用户可以再 `POST /runs` 开一条新运行。retry 认的是该项目最新一条运行；新运行一旦出现，旧的失败镜会 409。重试和「整段重开」现在是两条会互相挡住的路。
