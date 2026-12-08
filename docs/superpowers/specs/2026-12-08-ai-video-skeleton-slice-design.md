@@ -209,7 +209,7 @@ GET    /api/v1/projects/{project_id}/events
 
 ### 7.2 DoD
 
-- [x] `docker compose up` 可启动 Postgres
+- [x] `docker compose -f infra/docker/docker-compose.yml up -d` 可启动 Postgres
 - [x] 上述 API 可用
 - [x] 主图 7 节点含 interrupt 跑通
 - [x] 核心集成测试通过

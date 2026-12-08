@@ -27,3 +27,5 @@
 仓库根目录没有 Compose 文件，必须使用 README 规定的 `-f infra/docker/docker-compose.yml` 参数。Docker 提示同一 Compose 项目名下存在其他仓库遗留的孤儿容器，但本切片配置本身仍仅包含 PostgreSQL，验收未使用或删除这些外部容器。
 
 设计规格原 DoD 将主图误写为“6 步”，但第 3.1 节实际列出 7 个节点；验收时已修正计数，未改变实现范围。
+
+补充复核：设计规格 DoD 中的 PostgreSQL 启动命令已修正为 `docker compose -f infra/docker/docker-compose.yml up -d`，并确认 README 使用相同命令。
