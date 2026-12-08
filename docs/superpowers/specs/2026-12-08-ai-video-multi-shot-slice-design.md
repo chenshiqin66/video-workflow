@@ -224,7 +224,7 @@ MAX_SHOTS_PER_PROJECT=8
 ## 8. 与前后切片关系
 
 - **取代**切片 C 的「仅第 1 镜 + 终态 `shot_approved`」主路径语义；C 的 Shot/Slot/Asset/Media Provider 实现复用并扩展。  
-- 其后：声音 + FFmpeg；前端工作台；可选 Redis Worker 升级限流实现。  
+- 切片 E：按镜 TTS 与视觉并行（独立 `audio_status`）；其后 FFmpeg 成片、前端。  
 
 ## 9. 自检纪要
 
