@@ -9,5 +9,6 @@ storage/**
 !storage/.gitkeep
 *.pyc
 .mypy_cache/
+node_modules/
 dist/
 *.egg-info/
