@@ -11,26 +11,27 @@ class Base(DeclarativeBase):
 
 
 _engine = None
-SessionLocal: sessionmaker[Session] | None = None
+SessionLocal = sessionmaker(autoflush=False, autocommit=False)
 
 
 def get_engine():
-    global _engine, SessionLocal
+    global _engine
     if _engine is None:
         _engine = create_engine(get_settings().database_url, pool_pre_ping=True, connect_args={'connect_timeout': 10})
-        SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
+        SessionLocal.configure(bind=_engine)
     return _engine
 
 
 def init_db() -> None:
-    get_engine()
-    # models imported later in Task 2 via Base.metadata.create_all
+    from ai_video.domain import models  # noqa: F401
+
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
 
 
 def get_session() -> Generator[Session, None, None]:
-    if SessionLocal is None:
+    if _engine is None:
         get_engine()
-    assert SessionLocal is not None
     session = SessionLocal()
     try:
         yield session
