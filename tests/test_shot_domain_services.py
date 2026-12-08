@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ai_video.db import SessionLocal, init_db
 from ai_video.domain.enums import (
+    AudioStatus,
     MediaType,
     ProjectStatus,
     ReferenceSlotStatus,
@@ -31,9 +32,11 @@ from ai_video.domain.services import (
     list_shots_for_project,
     list_storyboard_shots_capped,
     materialize_all_shots,
+    mark_shot_audio,
     mark_shot_status,
     media_job_idempotency_key,
     set_run_stage,
+    speech_job_idempotency_key,
     start_run,
 )
 
@@ -65,6 +68,64 @@ def test_media_job_idempotency_key_includes_shot_kind_and_generation():
     ) != media_job_idempotency_key(run_id, 2, "image", 1)
     with pytest.raises(ValueError):
         media_job_idempotency_key(run_id, 1, "audio", 1)
+
+
+def test_speech_job_idempotency_key():
+    run_id = uuid.uuid4()
+    assert speech_job_idempotency_key(run_id, 2, 3) == f"{run_id}:shot2:speech:gen3"
+
+
+def test_refresh_prior_round_shot_resets_audio(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    shot = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=1,
+        visual_description="旧画面",
+        status=ShotStatus.APPROVED,
+    )
+    session.flush()
+    asset = create_asset(
+        session,
+        project_id=project.id,
+        media_type=MediaType.AUDIO,
+        storage_uri="memory://old.wav",
+        mime_type="audio/wav",
+    )
+    session.flush()
+    mark_shot_audio(session, shot, AudioStatus.READY, audio_asset_id=asset.id)
+    assert shot.audio_status == AudioStatus.READY
+    assert shot.audio_asset_id == asset.id
+
+    ids = get_or_create_shots(
+        session,
+        project_id=project.id,
+        shots=[{"shot_number": 1, "visual_description": "新画面"}],
+    )
+    refreshed = get_shot(session, ids[0])
+    assert refreshed is not None
+    assert refreshed.status == ShotStatus.PENDING
+    assert refreshed.audio_status == AudioStatus.PENDING
+    assert refreshed.audio_asset_id is None
+    assert refreshed.visual_description == "新画面"
+
+
+def test_build_progress_summarizes_audio_status(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    ready = create_shot(session, project_id=project.id, shot_number=1)
+    skipped = create_shot(session, project_id=project.id, shot_number=2)
+    session.flush()
+    mark_shot_audio(session, ready, AudioStatus.READY)
+    mark_shot_audio(session, skipped, AudioStatus.SKIPPED)
+
+    progress = build_progress(session, project.id)
+    assert progress.audio_status == "ready"
+
+    mark_shot_audio(session, skipped, AudioStatus.FAILED)
+    progress = build_progress(session, project.id)
+    assert progress.audio_status == "partial_failed"
 
 
 def test_generation_job_reuses_same_idempotency_key(session):
