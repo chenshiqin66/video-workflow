@@ -1,5 +1,8 @@
 __pycache__/
 .pytest_cache/
+.worktrees/
+worktrees/
+.superpowers/
 .venv/
 .env
 storage/**
