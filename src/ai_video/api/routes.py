@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from ai_video.api.deps import get_graph, get_session
 from ai_video.domain.enums import ArtifactStatus, ArtifactType, WorkflowRunStatus
-from ai_video.domain.models import GenerationJob, WorkflowEvent
+from ai_video.domain.models import GenerationJob, WorkflowEvent, WorkflowRun
 from ai_video.domain.schemas import (
     ArtifactRead,
     GenerationJobRead,
@@ -28,6 +28,7 @@ from ai_video.domain.services import (
     get_artifact,
     get_project,
     list_artifacts,
+    mark_run_failed,
     start_run,
 )
 
@@ -42,6 +43,33 @@ def _project_or_404(session: Session, project_id: uuid.UUID):
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
     return project
+
+
+def _persist_graph_failure(
+    session: Session,
+    run_id: uuid.UUID,
+    error: Exception,
+    *,
+    operation: str,
+) -> None:
+    """回滚当前请求事务后，持久化图执行失败。"""
+    session.rollback()
+    run = session.get(WorkflowRun, run_id, populate_existing=True)
+    if run is None:
+        raise RuntimeError(f"工作流运行不存在：{run_id}") from error
+    mark_run_failed(session, run, error, operation=operation)
+    session.commit()
+
+
+def _graph_failure_response(error: Exception) -> HTTPException:
+    error_message = str(error) or error.__class__.__name__
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={
+            "message": "工作流执行失败",
+            "error": error_message,
+        },
+    )
 
 
 @router.post(
@@ -90,13 +118,23 @@ def post_run(project_id: uuid.UUID, session: SessionDep, graph: GraphDep):
             },
         ) from None
 
-    graph.invoke(
-        {
-            "project_id": str(project_id),
-            "workflow_run_id": str(run.id),
-        },
-        config={"configurable": {"thread_id": run.thread_id}},
-    )
+    try:
+        graph.invoke(
+            {
+                "project_id": str(project_id),
+                "workflow_run_id": str(run.id),
+            },
+            config={"configurable": {"thread_id": run.thread_id}},
+        )
+    except Exception as error:
+        _persist_graph_failure(
+            session,
+            run.id,
+            error,
+            operation="start",
+        )
+        raise _graph_failure_response(error) from error
+
     session.refresh(run)
     return run
 
@@ -132,6 +170,25 @@ def post_review(
             detail="没有可审核的内容成果",
         )
 
+    try:
+        graph.invoke(
+            Command(
+                resume={
+                    "decision": payload.decision.value,
+                    "comment": payload.comment,
+                }
+            ),
+            config={"configurable": {"thread_id": run.thread_id}},
+        )
+    except Exception as error:
+        _persist_graph_failure(
+            session,
+            run.id,
+            error,
+            operation="review_resume",
+        )
+        raise _graph_failure_response(error) from error
+
     review = create_review(
         session,
         project_id=project_id,
@@ -142,15 +199,6 @@ def post_review(
         comment=payload.comment,
     )
     session.commit()
-    graph.invoke(
-        Command(
-            resume={
-                "decision": payload.decision.value,
-                "comment": payload.comment,
-            }
-        ),
-        config={"configurable": {"thread_id": run.thread_id}},
-    )
     return {
         "id": str(review.id),
         "workflow_run_id": str(run.id),

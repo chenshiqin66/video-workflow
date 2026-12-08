@@ -5,6 +5,7 @@ from typing import Literal
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command, interrupt
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ai_video.agents.mock_runtime import (
@@ -17,7 +18,7 @@ from ai_video.domain.enums import (
     GenerationJobStatus,
     WorkflowRunStatus,
 )
-from ai_video.domain.models import GenerationJob, Project, WorkflowRun
+from ai_video.domain.models import Artifact, GenerationJob, Project, WorkflowRun
 from ai_video.domain.services import (
     append_event,
     create_artifact,
@@ -101,8 +102,37 @@ class WorkflowNodes:
 
     def understand_brief(self, state: GraphState) -> dict:
         project_id, run_id = self._ids(state)
+        task_id = f"{run_id}:understand_brief"
         with self.session_factory() as session, session.begin():
             project, run = self._load_context(session, project_id, run_id)
+
+            state_artifact_id = state.get("brief_artifact_id")
+            if state_artifact_id:
+                state_artifact = get_artifact(
+                    session,
+                    uuid.UUID(state_artifact_id),
+                )
+                if (
+                    state_artifact is not None
+                    and state_artifact.project_id == project_id
+                    and state_artifact.artifact_type
+                    == ArtifactType.CREATIVE_BRIEF
+                ):
+                    return {"brief_artifact_id": str(state_artifact.id)}
+
+            existing = session.scalar(
+                select(Artifact)
+                .where(
+                    Artifact.project_id == project_id,
+                    Artifact.artifact_type == ArtifactType.CREATIVE_BRIEF,
+                    Artifact.created_by_task_id == task_id,
+                )
+                .order_by(Artifact.created_at, Artifact.id)
+                .limit(1)
+            )
+            if existing is not None:
+                return {"brief_artifact_id": str(existing.id)}
+
             set_run_stage(
                 session,
                 run,
@@ -118,6 +148,7 @@ class WorkflowNodes:
                 content_json=brief_content,
                 schema_version=str(brief_content["schema_version"]),
                 status=ArtifactStatus.DRAFT,
+                created_by_task_id=task_id,
             )
             session.flush()
             artifact_id = str(artifact.id)
@@ -139,11 +170,42 @@ class WorkflowNodes:
             if brief is None or brief.project_id != project_id:
                 raise ValueError(f"创意简报不存在或不属于项目：{brief_id}")
 
+            if (
+                run.status == WorkflowRunStatus.AWAITING_REVIEW
+                and run.current_stage == "await_content_review"
+            ):
+                existing = session.scalar(
+                    select(Artifact)
+                    .where(
+                        Artifact.project_id == project_id,
+                        Artifact.artifact_type
+                        == ArtifactType.CONTENT_BUNDLE,
+                        Artifact.status == ArtifactStatus.PENDING_REVIEW,
+                        Artifact.created_by_task_id.like(
+                            f"{run_id}:produce_content_bundle:%"
+                        ),
+                    )
+                    .order_by(
+                        Artifact.version_number.desc(),
+                        Artifact.created_at.desc(),
+                    )
+                    .limit(1)
+                )
+                if existing is not None:
+                    return {"content_artifact_id": str(existing.id)}
+
             supersede_pending_content(session, project_id)
             content = build_content_bundle(
                 brief.content_json,
                 state.get("revision_note"),
             )
+            latest_version = session.scalar(
+                select(func.max(Artifact.version_number)).where(
+                    Artifact.project_id == project_id,
+                    Artifact.artifact_type == ArtifactType.CONTENT_BUNDLE,
+                )
+            )
+            version_number = (latest_version or 0) + 1
             artifact = create_artifact(
                 session,
                 project_id=project_id,
@@ -152,6 +214,10 @@ class WorkflowNodes:
                 content_json=content,
                 schema_version=str(content["schema_version"]),
                 status=ArtifactStatus.PENDING_REVIEW,
+                created_by_task_id=(
+                    f"{run_id}:produce_content_bundle:v{version_number}"
+                ),
+                version_number=version_number,
             )
             session.flush()
             artifact_id = str(artifact.id)
@@ -302,6 +368,8 @@ class WorkflowNodes:
         project_id, run_id = self._ids(state)
         with self.session_factory() as session, session.begin():
             _, run = self._load_context(session, project_id, run_id)
+            if run.status == WorkflowRunStatus.READY_FOR_COMPOSE:
+                return {}
             set_run_stage(
                 session,
                 run,

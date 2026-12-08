@@ -13,6 +13,7 @@ from ai_video.domain.enums import (
     ArtifactType,
     GenerationJobStatus,
     ProjectStatus,
+    WorkflowRunStatus,
 )
 from ai_video.domain.models import (
     Artifact,
@@ -192,6 +193,99 @@ def test_submit_mock_media_job_is_idempotent(storage_root):
             )
         )
         assert len(jobs) == 1
+
+
+def test_content_nodes_reuse_artifacts_on_replay(storage_root):
+    project_id, run_id, _ = _create_run()
+    nodes = WorkflowNodes(
+        session_factory=SessionLocal,
+        storage_root=storage_root,
+    )
+    state = {
+        "project_id": str(project_id),
+        "workflow_run_id": str(run_id),
+    }
+
+    first_brief = nodes.understand_brief(state)
+    replayed_brief = nodes.understand_brief(state)
+    assert replayed_brief == first_brief
+
+    state.update(first_brief)
+    first_content = nodes.produce_content_bundle(state)
+    replayed_content = nodes.produce_content_bundle(state)
+    assert replayed_content == first_content
+
+    with SessionLocal() as session:
+        artifacts = list(
+            session.scalars(
+                select(Artifact).where(Artifact.project_id == project_id)
+            )
+        )
+        brief_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "brief_created",
+                )
+            )
+        )
+        content_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "content_ready",
+                )
+            )
+        )
+
+    briefs = [
+        item
+        for item in artifacts
+        if item.artifact_type == ArtifactType.CREATIVE_BRIEF
+    ]
+    bundles = [
+        item
+        for item in artifacts
+        if item.artifact_type == ArtifactType.CONTENT_BUNDLE
+    ]
+    assert len(briefs) == 1
+    assert briefs[0].created_by_task_id == f"{run_id}:understand_brief"
+    assert len(bundles) == 1
+    assert bundles[0].created_by_task_id == (
+        f"{run_id}:produce_content_bundle:v1"
+    )
+    assert len(brief_events) == 1
+    assert len(content_events) == 1
+
+
+def test_mark_ready_for_compose_does_not_duplicate_completed_event(
+    storage_root,
+):
+    project_id, run_id, _ = _create_run()
+    nodes = WorkflowNodes(
+        session_factory=SessionLocal,
+        storage_root=storage_root,
+    )
+    state = {
+        "project_id": str(project_id),
+        "workflow_run_id": str(run_id),
+    }
+
+    nodes.mark_ready_for_compose(state)
+    nodes.mark_ready_for_compose(state)
+
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        completed_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "completed",
+                )
+            )
+        )
+        assert run.status == WorkflowRunStatus.READY_FOR_COMPOSE
+        assert len(completed_events) == 1
 
 
 def test_await_media_completion_is_idempotent_on_replay(storage_root):

@@ -1,8 +1,12 @@
 import uuid
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
 from ai_video.api.main import create_app
+from ai_video.db import SessionLocal
+from ai_video.domain.models import ReviewDecision
 
 
 def _create_project(client: TestClient, label: str = "Demo") -> dict:
@@ -97,6 +101,80 @@ def test_duplicate_run_returns_409():
             f"/api/v1/projects/{project['id']}/progress"
         )
         assert progress.json()["status"] == "awaiting_review"
+
+
+def test_run_graph_failure_marks_failed_and_allows_new_run():
+    app = create_app()
+    with TestClient(app) as client:
+        project = _create_project(client, "RunFailure")
+        project_id = project["id"]
+
+        with patch.object(
+            app.state.graph,
+            "invoke",
+            side_effect=RuntimeError("模拟启动失败"),
+        ):
+            failed = client.post(f"/api/v1/projects/{project_id}/runs")
+
+        assert failed.status_code == 500
+        assert failed.json()["detail"]["error"] == "模拟启动失败"
+
+        progress = client.get(
+            f"/api/v1/projects/{project_id}/progress"
+        ).json()
+        failed_run_id = progress["workflow_run"]["id"]
+        assert progress["status"] == "failed"
+        assert progress["workflow_run"]["status"] == "failed"
+        assert progress["workflow_run"]["last_error"] == "模拟启动失败"
+        assert any(
+            event["event_type"] == "run_failed"
+            and event["payload_json"]["operation"] == "start"
+            for event in progress["events"]
+        )
+
+        retry = client.post(f"/api/v1/projects/{project_id}/runs")
+        assert retry.status_code == 201
+        assert retry.json()["id"] != failed_run_id
+        assert retry.json()["status"] == "awaiting_review"
+
+
+def test_review_resume_failure_marks_failed_without_recording_decision():
+    app = create_app()
+    with TestClient(app) as client:
+        project = _create_project(client, "ReviewFailure")
+        project_id = project["id"]
+        started = client.post(f"/api/v1/projects/{project_id}/runs")
+        assert started.status_code == 201
+        run_id = started.json()["id"]
+
+        with patch.object(
+            app.state.graph,
+            "invoke",
+            side_effect=RuntimeError("模拟恢复失败"),
+        ):
+            failed = client.post(
+                f"/api/v1/projects/{project_id}/reviews",
+                json={"decision": "approve", "comment": None},
+            )
+
+        assert failed.status_code == 500
+        progress = client.get(
+            f"/api/v1/projects/{project_id}/progress"
+        ).json()
+        assert progress["status"] == "failed"
+        assert progress["workflow_run"]["last_error"] == "模拟恢复失败"
+
+        with SessionLocal() as session:
+            review_count = session.scalar(
+                select(func.count())
+                .select_from(ReviewDecision)
+                .where(ReviewDecision.workflow_run_id == uuid.UUID(run_id))
+            )
+        assert review_count == 0
+
+        retry = client.post(f"/api/v1/projects/{project_id}/runs")
+        assert retry.status_code == 201
+        assert retry.json()["id"] != run_id
 
 
 def test_reject_then_approve_via_api():

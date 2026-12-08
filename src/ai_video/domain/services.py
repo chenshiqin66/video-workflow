@@ -144,6 +144,35 @@ def set_run_stage(
     project.status = ProjectStatus(status.value)
 
 
+def mark_run_failed(
+    session: Session,
+    run: WorkflowRun,
+    error: Exception,
+    *,
+    operation: str,
+) -> None:
+    """将图执行失败持久化为终态，并留下可诊断事件。"""
+    error_message = str(error) or error.__class__.__name__
+    run.last_error = error_message
+    set_run_stage(
+        session,
+        run,
+        run.current_stage,
+        WorkflowRunStatus.FAILED,
+    )
+    append_event(
+        session,
+        project_id=run.project_id,
+        workflow_run_id=run.id,
+        event_type="run_failed",
+        payload_json={
+            "operation": operation,
+            "error": error_message,
+            "error_type": error.__class__.__name__,
+        },
+    )
+
+
 def create_artifact(
     session: Session,
     *,

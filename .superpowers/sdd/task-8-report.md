@@ -29,3 +29,14 @@
 设计规格原 DoD 将主图误写为“6 步”，但第 3.1 节实际列出 7 个节点；验收时已修正计数，未改变实现范围。
 
 补充复核：设计规格 DoD 中的 PostgreSQL 启动命令已修正为 `docker compose -f infra/docker/docker-compose.yml up -d`，并确认 README 使用相同命令。
+
+## 全分支复核重要问题修复
+
+- `POST /runs` 与 `POST /reviews` 现在捕获图执行异常，将运行标记为 `failed`，保存 `last_error`，追加 `run_failed` 事件并返回 HTTP 500。
+- 审核决定改为图恢复成功后再写入；恢复失败不会留下成功的 `ReviewDecision`。
+- 失败运行不再占用活动运行位置，客户端可重新启动新运行。
+- `understand_brief` 使用稳定任务 ID 复用创意简报；`produce_content_bundle` 复用当前待审内容，并按版本写入稳定任务 ID。
+- `mark_ready_for_compose` 在终态重放时直接返回，不重复写入 `completed` 事件。
+- 新增启动失败恢复、审核恢复失败、内容节点重放和完成节点重放测试。
+- 验证命令：`.venv\Scripts\python.exe -m pytest tests -v`
+- 验证结果：23 项全部通过，耗时 2.34 秒；Python 语法检查、差异格式检查和 IDE lint 均通过。
