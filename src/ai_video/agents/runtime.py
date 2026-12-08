@@ -44,6 +44,7 @@ def run_content_step(
     role: str,
     source_prompt: str,
     upstream_artifacts: list[dict],
+    project: dict | None = None,
     revision_note: str | None = None,
     provider: ContentLLMProvider | None = None,
 ) -> dict:
@@ -52,15 +53,23 @@ def run_content_step(
     if schema is None:
         raise ValueError(f"unsupported content role: {role}")
 
+    schema_json = json.dumps(
+        schema.model_json_schema(),
+        ensure_ascii=False,
+    )
     system = (
         f"你是视频内容工作流中的 {role} Agent。"
         f"请仅返回符合 {schema.__name__} 的 JSON 对象，"
         "不要添加 Markdown 或解释。"
+        f"\n必须严格遵守以下 JSON Schema：\n{schema_json}"
     )
     user = json.dumps(
         {
             "source_prompt": source_prompt,
-            "upstream_artifacts": upstream_artifacts,
+            "upstream": {
+                "project": project or {},
+                "artifacts": upstream_artifacts,
+            },
             "revision_note": revision_note,
         },
         ensure_ascii=False,

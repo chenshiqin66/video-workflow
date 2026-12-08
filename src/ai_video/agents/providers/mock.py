@@ -18,11 +18,13 @@ class MockContentLLMProvider:
     ) -> dict:
         del system
         payload: dict[str, Any] = json.loads(user)
-        upstream_artifacts = payload.get("upstream_artifacts", [])
+        upstream = payload.get("upstream", {})
+        if not isinstance(upstream, dict):
+            upstream = {}
         return build_for_role(
             schema_name,
             source_prompt=str(payload["source_prompt"]),
-            upstream={"artifacts": upstream_artifacts},
+            upstream=upstream,
             revision_note=payload.get("revision_note"),
         )
 

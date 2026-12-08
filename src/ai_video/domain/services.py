@@ -283,12 +283,15 @@ def supersede_artifacts_from_role(
     session: Session,
     project_id: uuid.UUID,
     redo_from: str,
+    artifact_ids: list[uuid.UUID],
 ) -> None:
     try:
         start_index = ROLE_ORDER.index(redo_from)
     except ValueError as error:
         raise ValueError(f"未知内容角色：{redo_from}") from error
 
+    if not artifact_ids:
+        return
     session.flush()
     affected_types = [
         ROLE_TO_ARTIFACT_TYPE[role] for role in ROLE_ORDER[start_index:]
@@ -296,6 +299,7 @@ def supersede_artifacts_from_role(
     artifacts = session.scalars(
         select(Artifact).where(
             Artifact.project_id == project_id,
+            Artifact.id.in_(artifact_ids),
             Artifact.artifact_type.in_(affected_types),
             Artifact.status != ArtifactStatus.SUPERSEDED,
         )

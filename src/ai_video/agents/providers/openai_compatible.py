@@ -1,6 +1,7 @@
 """OpenAI Chat Completions 兼容的内容 Provider。"""
 
 import json
+import time
 
 import httpx
 
@@ -16,6 +17,7 @@ class OpenAICompatibleProvider:
         model: str,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 30.0,
+        retry_backoff: float = 0.1,
     ) -> None:
         if not api_key.strip():
             raise ValueError("CONTENT_LLM_API_KEY 未配置，无法使用 real 模式")
@@ -24,6 +26,41 @@ class OpenAICompatibleProvider:
         self._model = model
         self._transport = transport
         self._timeout = timeout
+        self._retry_backoff = retry_backoff
+
+    def _post_with_retry(self, messages: list[dict[str, str]]) -> httpx.Response:
+        last_error: httpx.TimeoutException | httpx.HTTPStatusError | None = None
+        for attempt in range(2):
+            try:
+                with httpx.Client(
+                    transport=self._transport,
+                    timeout=self._timeout,
+                ) as client:
+                    response = client.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self._api_key}"
+                        },
+                        json={
+                            "model": self._model,
+                            "messages": messages,
+                            "response_format": {"type": "json_object"},
+                        },
+                    )
+                    response.raise_for_status()
+                return response
+            except httpx.TimeoutException as exc:
+                last_error = exc
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500:
+                    raise
+                last_error = exc
+
+            if attempt == 0:
+                time.sleep(self._retry_backoff)
+
+        assert last_error is not None
+        raise last_error
 
     def generate_json(
         self,
@@ -49,20 +86,7 @@ class OpenAICompatibleProvider:
                         ),
                     }
                 )
-            with httpx.Client(
-                transport=self._transport,
-                timeout=self._timeout,
-            ) as client:
-                response = client.post(
-                    f"{self._base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    json={
-                        "model": self._model,
-                        "messages": messages,
-                        "response_format": {"type": "json_object"},
-                    },
-                )
-                response.raise_for_status()
+            response = self._post_with_retry(messages)
 
             try:
                 content = response.json()["choices"][0]["message"]["content"]

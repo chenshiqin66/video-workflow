@@ -140,10 +140,24 @@ def test_artifact_review_and_supersede_services(session):
     assert second.status == ArtifactStatus.DRAFT
 
 
-def test_supersede_artifacts_from_role_marks_role_and_downstream_only(session):
+def test_supersede_artifacts_from_role_only_marks_explicit_current_run_ids(
+    session,
+):
     project = create_project(session, title="t", source_prompt="p")
     other_project = create_project(session, title="other", source_prompt="p")
     session.flush()
+    older_run_id = uuid.uuid4()
+    current_run_id = uuid.uuid4()
+    older_approved = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.STORY_OUTLINE,
+        title="旧运行已批准故事",
+        status=ArtifactStatus.APPROVED,
+        content_json={"run": "older"},
+        schema_version="1",
+        created_by_task_id=f"{older_run_id}:story:gen0",
+    )
     artifacts = {}
     for role in ROLE_ORDER:
         artifacts[role] = create_artifact(
@@ -153,6 +167,7 @@ def test_supersede_artifacts_from_role_marks_role_and_downstream_only(session):
             title=role,
             content_json={"role": role},
             schema_version="1",
+            created_by_task_id=f"{current_run_id}:{role}:gen0",
         )
     already_superseded = create_artifact(
         session,
@@ -172,8 +187,17 @@ def test_supersede_artifacts_from_role_marks_role_and_downstream_only(session):
         schema_version="1",
     )
 
-    supersede_artifacts_from_role(session, project.id, "story")
+    current_run_ids = [
+        artifacts[role].id for role in ROLE_ORDER[ROLE_ORDER.index("story") :]
+    ]
+    supersede_artifacts_from_role(
+        session,
+        project.id,
+        "story",
+        current_run_ids,
+    )
 
+    assert older_approved.status == ArtifactStatus.APPROVED
     assert artifacts["brief"].status == ArtifactStatus.DRAFT
     assert artifacts["research"].status == ArtifactStatus.DRAFT
     for role in ROLE_ORDER[2:]:
@@ -187,7 +211,12 @@ def test_supersede_artifacts_from_role_rejects_unknown_role(session):
     session.flush()
 
     with pytest.raises(ValueError, match="未知内容角色"):
-        supersede_artifacts_from_role(session, project.id, "unsupported")
+        supersede_artifacts_from_role(
+            session,
+            project.id,
+            "unsupported",
+            [],
+        )
 
 
 def test_content_chain_review_status_updates_are_project_scoped(session):

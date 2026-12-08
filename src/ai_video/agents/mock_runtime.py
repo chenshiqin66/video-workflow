@@ -50,11 +50,9 @@ def build_for_role(
 ) -> dict[str, Any]:
     """为内容角色构造可重复、可校验的 mock 输出。"""
     project_context = upstream.get("project", {})
-    target_duration = (
-        project_context.get("target_duration", 60)
-        if isinstance(project_context, dict)
-        else 60
-    )
+    if not isinstance(project_context, dict):
+        project_context = {}
+    target_duration = project_context.get("target_duration", 60)
     common = {
         "schema_version": "1",
         "source_prompt": source_prompt,
@@ -67,8 +65,14 @@ def build_for_role(
             "objective": f"围绕“{source_prompt}”制作清晰、有吸引力的短视频。",
             "constraints": {
                 "format": "short_video",
-                "language": "zh-CN",
                 "target_duration": target_duration,
+                "aspect_ratio": project_context.get("aspect_ratio", "16:9"),
+                "language": project_context.get("language", "zh-CN"),
+                "resolution": project_context.get(
+                    "resolution",
+                    "1920x1080",
+                ),
+                "frame_rate": project_context.get("frame_rate", 30.0),
             },
         },
         "research": {

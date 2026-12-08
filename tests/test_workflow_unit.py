@@ -45,12 +45,15 @@ def storage_root():
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _create_run():
+def _create_run(**project_kwargs):
     init_db()
     session = SessionLocal()
     try:
         project = create_project(
-            session, title="t", source_prompt=f"一只猫的旅行-{uuid.uuid4()}"
+            session,
+            title="t",
+            source_prompt=f"一只猫的旅行-{uuid.uuid4()}",
+            **project_kwargs,
         )
         session.flush()
         run = start_run(session, project.id)
@@ -283,6 +286,41 @@ def test_content_nodes_reuse_artifacts_on_replay(storage_root):
         f"{run_id}:dialogue:gen0",
         f"{run_id}:storyboard:gen0",
     }
+
+
+def test_content_nodes_pass_project_constraints_to_mock_provider(storage_root):
+    project_id, run_id, _ = _create_run(
+        target_duration=90,
+        aspect_ratio="9:16",
+        language="zh-TW",
+        resolution="1080x1920",
+        frame_rate=24.0,
+    )
+    nodes = WorkflowNodes(
+        session_factory=SessionLocal,
+        storage_root=storage_root,
+    )
+
+    result = nodes.understand_brief(
+        {
+            "project_id": str(project_id),
+            "workflow_run_id": str(run_id),
+        }
+    )
+
+    with SessionLocal() as session:
+        artifact = session.get(
+            Artifact,
+            uuid.UUID(result["brief_artifact_id"]),
+        )
+        assert artifact.content_json["constraints"] == {
+            "format": "short_video",
+            "target_duration": 90,
+            "aspect_ratio": "9:16",
+            "language": "zh-TW",
+            "resolution": "1080x1920",
+            "frame_rate": 24.0,
+        }
 
 
 def test_mark_content_approved_does_not_duplicate_event(

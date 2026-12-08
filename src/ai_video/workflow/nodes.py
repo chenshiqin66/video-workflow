@@ -458,13 +458,26 @@ class WorkflowNodes(_SliceAWorkflowNodes):
     """内容切片工作流节点。"""
 
     @staticmethod
+    def _project_context(project: Project) -> dict[str, object]:
+        return {
+            "target_duration": project.target_duration,
+            "aspect_ratio": project.aspect_ratio,
+            "language": project.language,
+            "resolution": project.resolution,
+            "frame_rate": project.frame_rate,
+        }
+
+    @staticmethod
     def _generation(state: GraphState, role: str) -> int:
         return state.get("content_generations", {}).get(role, 0)
 
     @staticmethod
-    def _content_artifact_ids(state: GraphState) -> list[uuid.UUID]:
+    def _content_artifact_ids(
+        state: GraphState,
+        roles: list[str] = CONTENT_ROLES,
+    ) -> list[uuid.UUID]:
         artifact_ids: list[uuid.UUID] = []
-        for role in CONTENT_ROLES:
+        for role in roles:
             state_key = ROLE_CONFIG[role][0]
             artifact_id = state.get(state_key)
             if artifact_id is None:
@@ -518,6 +531,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 role=role,
                 source_prompt=project.source_prompt,
                 upstream_artifacts=upstream_artifacts,
+                project=self._project_context(project),
                 revision_note=state.get("revision_note"),
             )
             artifact = create_artifact(
@@ -638,6 +652,12 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                     session,
                     project_id,
                     redo_from,
+                    self._content_artifact_ids(
+                        state,
+                        CONTENT_ROLES[
+                            CONTENT_ROLES.index(redo_from) :
+                        ],
+                    ),
                 )
                 set_run_stage(
                     session,
