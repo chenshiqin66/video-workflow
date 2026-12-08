@@ -1,5 +1,6 @@
 import shutil
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,6 @@ from ai_video.db import SessionLocal, init_db
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
-    GenerationJobStatus,
     ProjectStatus,
     WorkflowRunStatus,
 )
@@ -24,6 +24,16 @@ from ai_video.domain.models import (
 from ai_video.domain.services import create_project, get_project, start_run
 from ai_video.workflow.graph import build_graph
 from ai_video.workflow.nodes import WorkflowNodes
+
+
+CONTENT_TYPES = {
+    ArtifactType.CREATIVE_BRIEF,
+    ArtifactType.RESEARCH,
+    ArtifactType.STORY_OUTLINE,
+    ArtifactType.SCRIPT,
+    ArtifactType.DIALOGUE,
+    ArtifactType.STORYBOARD,
+}
 
 
 @pytest.fixture()
@@ -70,7 +80,7 @@ def test_context_load_rejects_mismatched_config_thread_id(storage_root):
         )
 
 
-def test_happy_path_with_interrupt(storage_root):
+def test_happy_path_content_approved(storage_root):
     project_id, run_id, thread_id = _create_run()
     graph = build_graph(
         InMemorySaver(),
@@ -87,24 +97,32 @@ def test_happy_path_with_interrupt(storage_root):
     assert result.interrupts
 
     result2 = graph.invoke(
-        Command(resume={"decision": "approve", "comment": None}),
+        Command(
+            resume={
+                "decision": "approve",
+                "comment": None,
+                "redo_from": None,
+            }
+        ),
         config=config,
         version="v2",
     )
     assert not result2.interrupts
 
     with SessionLocal() as session:
-        assert get_project(session, project_id).status == ProjectStatus.READY_FOR_COMPOSE
+        assert (
+            get_project(session, project_id).status
+            == ProjectStatus.CONTENT_APPROVED
+        )
         run = session.get(WorkflowRun, run_id)
-        assert run.current_stage == "ready_for_compose"
+        assert run.status == WorkflowRunStatus.CONTENT_APPROVED
+        assert run.current_stage == "content_approved"
         assert run.finished_at is not None
-        approved_bundle = session.scalar(
-            select(Artifact).where(
-                Artifact.project_id == project_id,
-                Artifact.artifact_type == ArtifactType.CONTENT_BUNDLE,
+        artifacts = list(
+            session.scalars(
+                select(Artifact).where(Artifact.project_id == project_id)
             )
         )
-        assert approved_bundle.status == ArtifactStatus.APPROVED
         jobs = list(
             session.scalars(
                 select(GenerationJob).where(
@@ -112,15 +130,25 @@ def test_happy_path_with_interrupt(storage_root):
                 )
             )
         )
-        assert len(jobs) == 1
-        assert jobs[0].status == GenerationJobStatus.SUCCEEDED
-        assert jobs[0].idempotency_key == f"{run_id}:mock_media:v1"
-        assert (
-            storage_root / str(project_id) / f"{jobs[0].id}.mp4.txt"
-        ).exists()
+        completed_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "content_approved",
+                )
+            )
+        )
+
+    assert {item.artifact_type for item in artifacts} == CONTENT_TYPES
+    assert all(item.status == ArtifactStatus.APPROVED for item in artifacts)
+    assert all(item.created_by_task_id.endswith(":gen0") for item in artifacts)
+    assert jobs == []
+    assert len(completed_events) == 1
 
 
-def test_reject_then_approve_creates_revised_bundle(storage_root):
+def test_reject_redo_from_story_rebuilds_only_story_and_downstream(
+    storage_root,
+):
     project_id, run_id, thread_id = _create_run()
     graph = build_graph(
         InMemorySaver(),
@@ -136,63 +164,70 @@ def test_reject_then_approve_creates_revised_bundle(storage_root):
     assert first.interrupts
 
     rejected = graph.invoke(
-        Command(resume={"decision": "reject", "comment": "重写结尾"}),
+        Command(
+            resume={
+                "decision": "reject",
+                "comment": "重写结尾",
+                "redo_from": "story",
+            }
+        ),
         config=config,
         version="v2",
     )
     assert rejected.interrupts
 
     with SessionLocal() as session:
-        bundles = list(
+        artifacts = list(
             session.scalars(
                 select(Artifact)
-                .where(
-                    Artifact.project_id == project_id,
-                    Artifact.artifact_type == ArtifactType.CONTENT_BUNDLE,
-                )
-                .order_by(Artifact.version_number)
+                .where(Artifact.project_id == project_id)
+                .order_by(Artifact.artifact_type, Artifact.version_number)
             )
         )
-        assert len(bundles) == 2
-        assert bundles[0].status == ArtifactStatus.SUPERSEDED
-        assert bundles[1].status == ArtifactStatus.PENDING_REVIEW
-        assert bundles[1].content_json["revision_note"] == "重写结尾"
+
+    by_type: dict[ArtifactType, list[Artifact]] = {}
+    for artifact in artifacts:
+        by_type.setdefault(artifact.artifact_type, []).append(artifact)
+
+    for artifact_type in (
+        ArtifactType.CREATIVE_BRIEF,
+        ArtifactType.RESEARCH,
+    ):
+        assert len(by_type[artifact_type]) == 1
+        assert by_type[artifact_type][0].status == ArtifactStatus.PENDING_REVIEW
+        assert by_type[artifact_type][0].created_by_task_id.endswith(":gen0")
+
+    for artifact_type in (
+        ArtifactType.STORY_OUTLINE,
+        ArtifactType.SCRIPT,
+        ArtifactType.DIALOGUE,
+        ArtifactType.STORYBOARD,
+    ):
+        old, new = by_type[artifact_type]
+        assert old.status == ArtifactStatus.SUPERSEDED
+        assert old.created_by_task_id.endswith(":gen0")
+        assert new.status == ArtifactStatus.PENDING_REVIEW
+        assert new.created_by_task_id.endswith(":gen1")
+        assert new.content_json["revision_note"] == "重写结尾"
 
     approved = graph.invoke(
-        Command(resume={"decision": "approve", "comment": None}),
+        Command(
+            resume={
+                "decision": "approve",
+                "comment": None,
+                "redo_from": None,
+            }
+        ),
         config=config,
         version="v2",
     )
     assert not approved.interrupts
 
     with SessionLocal() as session:
-        assert get_project(session, project_id).status == ProjectStatus.READY_FOR_COMPOSE
-
-
-def test_submit_mock_media_job_is_idempotent(storage_root):
-    project_id, run_id, _ = _create_run()
-    nodes = WorkflowNodes(
-        session_factory=SessionLocal,
-        storage_root=storage_root,
-    )
-    state = {
-        "project_id": str(project_id),
-        "workflow_run_id": str(run_id),
-    }
-
-    first = nodes.submit_mock_media_job(state)
-    second = nodes.submit_mock_media_job(state)
-
-    assert first["media_job_id"] == second["media_job_id"]
-    with SessionLocal() as session:
-        jobs = list(
-            session.scalars(
-                select(GenerationJob).where(
-                    GenerationJob.workflow_run_id == run_id
-                )
-            )
+        assert (
+            get_project(session, project_id).status
+            == ProjectStatus.CONTENT_APPROVED
         )
-        assert len(jobs) == 1
 
 
 def test_content_nodes_reuse_artifacts_on_replay(storage_root):
@@ -206,14 +241,19 @@ def test_content_nodes_reuse_artifacts_on_replay(storage_root):
         "workflow_run_id": str(run_id),
     }
 
-    first_brief = nodes.understand_brief(state)
-    replayed_brief = nodes.understand_brief(state)
-    assert replayed_brief == first_brief
-
-    state.update(first_brief)
-    first_content = nodes.produce_content_bundle(state)
-    replayed_content = nodes.produce_content_bundle(state)
-    assert replayed_content == first_content
+    node_chain: list[Callable[[dict], dict]] = [
+        nodes.understand_brief,
+        nodes.research,
+        nodes.story,
+        nodes.script,
+        nodes.dialogue,
+        nodes.storyboard,
+    ]
+    for node in node_chain:
+        first = node(state)
+        replayed = node(state)
+        assert replayed == first
+        state.update(first)
 
     with SessionLocal() as session:
         artifacts = list(
@@ -221,44 +261,31 @@ def test_content_nodes_reuse_artifacts_on_replay(storage_root):
                 select(Artifact).where(Artifact.project_id == project_id)
             )
         )
-        brief_events = list(
+        created_events = list(
             session.scalars(
                 select(WorkflowEvent).where(
                     WorkflowEvent.workflow_run_id == run_id,
-                    WorkflowEvent.event_type == "brief_created",
-                )
-            )
-        )
-        content_events = list(
-            session.scalars(
-                select(WorkflowEvent).where(
-                    WorkflowEvent.workflow_run_id == run_id,
-                    WorkflowEvent.event_type == "content_ready",
+                    WorkflowEvent.event_type.like("%_created"),
                 )
             )
         )
 
-    briefs = [
-        item
-        for item in artifacts
-        if item.artifact_type == ArtifactType.CREATIVE_BRIEF
-    ]
-    bundles = [
-        item
-        for item in artifacts
-        if item.artifact_type == ArtifactType.CONTENT_BUNDLE
-    ]
-    assert len(briefs) == 1
-    assert briefs[0].created_by_task_id == f"{run_id}:understand_brief"
-    assert len(bundles) == 1
-    assert bundles[0].created_by_task_id == (
-        f"{run_id}:produce_content_bundle:v1"
-    )
-    assert len(brief_events) == 1
-    assert len(content_events) == 1
+    assert len(artifacts) == 6
+    assert len(created_events) == 6
+    assert {item.artifact_type for item in artifacts} == CONTENT_TYPES
+    assert {
+        item.created_by_task_id for item in artifacts
+    } == {
+        f"{run_id}:brief:gen0",
+        f"{run_id}:research:gen0",
+        f"{run_id}:story:gen0",
+        f"{run_id}:script:gen0",
+        f"{run_id}:dialogue:gen0",
+        f"{run_id}:storyboard:gen0",
+    }
 
 
-def test_mark_ready_for_compose_does_not_duplicate_completed_event(
+def test_mark_content_approved_does_not_duplicate_event(
     storage_root,
 ):
     project_id, run_id, _ = _create_run()
@@ -271,8 +298,8 @@ def test_mark_ready_for_compose_does_not_duplicate_completed_event(
         "workflow_run_id": str(run_id),
     }
 
-    nodes.mark_ready_for_compose(state)
-    nodes.mark_ready_for_compose(state)
+    nodes.mark_content_approved(state)
+    nodes.mark_content_approved(state)
 
     with SessionLocal() as session:
         run = session.get(WorkflowRun, run_id)
@@ -280,38 +307,10 @@ def test_mark_ready_for_compose_does_not_duplicate_completed_event(
             session.scalars(
                 select(WorkflowEvent).where(
                     WorkflowEvent.workflow_run_id == run_id,
-                    WorkflowEvent.event_type == "completed",
+                    WorkflowEvent.event_type == "content_approved",
                 )
             )
         )
-        assert run.status == WorkflowRunStatus.READY_FOR_COMPOSE
-        assert len(completed_events) == 1
-
-
-def test_await_media_completion_is_idempotent_on_replay(storage_root):
-    project_id, run_id, _ = _create_run()
-    nodes = WorkflowNodes(
-        session_factory=SessionLocal,
-        storage_root=storage_root,
-    )
-    state = {
-        "project_id": str(project_id),
-        "workflow_run_id": str(run_id),
-    }
-    state.update(nodes.submit_mock_media_job(state))
-
-    nodes.await_media_completion(state)
-    nodes.await_media_completion(state)
-
-    with SessionLocal() as session:
-        job = session.get(GenerationJob, uuid.UUID(state["media_job_id"]))
-        completed_events = list(
-            session.scalars(
-                select(WorkflowEvent).where(
-                    WorkflowEvent.workflow_run_id == run_id,
-                    WorkflowEvent.event_type == "media_job_completed",
-                )
-            )
-        )
-        assert job.status == GenerationJobStatus.SUCCEEDED
+        assert run.status == WorkflowRunStatus.CONTENT_APPROVED
+        assert run.current_stage == "content_approved"
         assert len(completed_events) == 1

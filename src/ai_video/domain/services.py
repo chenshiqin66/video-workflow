@@ -148,6 +148,7 @@ def set_run_stage(
     run.current_stage = stage
     run.status = status
     if status in (
+        WorkflowRunStatus.CONTENT_APPROVED,
         WorkflowRunStatus.READY_FOR_COMPOSE,
         WorkflowRunStatus.FAILED,
     ):
