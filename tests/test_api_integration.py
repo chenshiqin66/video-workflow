@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from ai_video.api.main import create_app
+from ai_video.api.routes import _pending_interrupts
 from ai_video.db import SessionLocal
 from ai_video.domain.enums import ProjectStatus, ShotStatus, WorkflowRunStatus
 from ai_video.domain.models import GenerationJob, Project, ReviewDecision, Shot, WorkflowRun
@@ -1597,6 +1598,74 @@ def test_failed_audio_retry_keeps_shots_approved(monkeypatch):
 
         again = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
         assert again.status_code == 409
+
+
+def test_audio_retry_during_shot_review_preserves_pending_interrupts(monkeypatch):
+    """镜头待审期间 audio-retry 不得毁掉 pending shot interrupt。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioRetryPending")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        thread_id = waiting["workflow_run"]["thread_id"]
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["workflow_run"]["status"] == "awaiting_shot_review"
+        assert failed["audio_status"] == "failed"
+        assert healthy["audio_status"] == "ready"
+        assert waiting["audio_status"] == "partial_failed"
+        assert {shot["status"] for shot in waiting["shots"]} == {
+            "awaiting_review"
+        }
+        assert _event_count(waiting["events"], "shot_approved") == 0
+        assert _event_count(waiting["events"], "shots_approved") == 0
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert retried.status_code == 200
+        assert retried.json()["shot_id"] == failed["id"]
+        assert retried.json()["workflow_run_id"] == run_id
+        assert retried.json()["run_status"] == "awaiting_shot_review"
+
+        after_retry = _progress(client, project_id)
+        assert after_retry["status"] == "awaiting_shot_review"
+        assert after_retry["workflow_run"]["status"] == "awaiting_shot_review"
+        assert after_retry["status"] != "partial_failed"
+        assert {shot["status"] for shot in after_retry["shots"]} == {
+            "awaiting_review"
+        }
+        assert _shot_by_number(after_retry, 2)["audio_status"] == "ready"
+        assert _shot_by_number(after_retry, 1)["audio_status"] == "ready"
+        assert after_retry["audio_status"] == "ready"
+        assert f"{run_id}:shot2:speech:gen1" in _idempotency_keys(
+            after_retry, "speech"
+        )
+
+        snapshot = app.state.graph.get_state(
+            {"configurable": {"thread_id": thread_id}},
+            subgraphs=True,
+        )
+        pending = _pending_interrupts(snapshot)
+        assert len(pending) >= 2
+
+        for shot in (healthy, failed):
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+
+        done = _progress(client, project_id)
+        assert done["status"] == "shots_approved"
+        assert done["workflow_run"]["status"] == "shots_approved"
+        assert done["current_stage"] == "shots_approved"
+        assert {item["status"] for item in done["shots"]} == {"approved"}
+        assert _shot_by_number(done, 2)["audio_status"] == "ready"
+        assert _shot_by_number(done, 1)["audio_status"] == "ready"
+        assert done["audio_status"] == "ready"
 
 
 def test_audio_retry_invoke_failure_restores_failed_without_visual_downgrade(
