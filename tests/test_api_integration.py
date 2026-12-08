@@ -1694,6 +1694,220 @@ def test_audio_retry_invoke_failure_restores_failed_without_visual_downgrade(
         assert restored["audio_status"] == "partial_failed"
 
 
+def _approve_waiting_shots(client: TestClient, project_id: str) -> dict:
+    waiting = _progress(client, project_id)
+    for shot in waiting["shots"]:
+        assert _approve_shot(client, project_id, shot["id"]).status_code == 200
+    return _progress(client, project_id)
+
+
+def _compose(client: TestClient, project_id: str):
+    return client.post(f"/api/v1/projects/{project_id}/compose")
+
+
+def test_compose_requires_shots_approved_run():
+    """最新 Run 不是 shots_approved 时（含进行中 / composed）必须 409。"""
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _create_project(client, "ComposeGate")["id"]
+        assert _compose(client, project_id).status_code == 409
+
+        assert client.post(f"/api/v1/projects/{project_id}/runs").status_code == 201
+        assert _progress(client, project_id)["status"] == "awaiting_review"
+        assert _compose(client, project_id).status_code == 409
+
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert _compose(client, project_id).status_code == 409
+
+        for shot in waiting["shots"]:
+            assert _approve_shot(client, project_id, shot["id"]).status_code == 200
+        done = _progress(client, project_id)
+        assert done["status"] == "composed"
+        already = _compose(client, project_id)
+        assert already.status_code == 409
+        still = _progress(client, project_id)
+        assert still["status"] == "composed"
+        assert still["workflow_run"]["status"] == "composed"
+
+
+def test_compose_rejects_partial_failed():
+    app = create_app()
+    with TestClient(app) as client:
+        seeded = _seed_partial_failed_shot(client)
+        blocked = _compose(client, seeded["project_id"])
+        assert blocked.status_code == 409
+        progress = _progress(client, seeded["project_id"])
+        assert progress["status"] == "partial_failed"
+        assert progress["workflow_run"]["status"] == "partial_failed"
+
+
+def test_compose_rejects_when_audio_not_ready(monkeypatch):
+    """视觉已 shots_approved 但声音未齐：ComposeNotReadyError 映射 409。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ComposeUnready")
+        _approve_content(client, project_id)
+        approved = _approve_waiting_shots(client, project_id)
+        assert approved["status"] == "shots_approved"
+        assert approved["composition_asset_id"] is None
+        assert approved["composition_status"] == "idle"
+
+        blocked = _compose(client, project_id)
+        assert blocked.status_code == 409
+        still = _progress(client, project_id)
+        assert still["status"] == "shots_approved"
+        assert still["workflow_run"]["status"] == "shots_approved"
+        assert still["composition_status"] == "idle"
+        assert still["composition_asset_id"] is None
+        assert _event_count(still["events"], "compose_failed") == 0
+        assert _event_count(still["events"], "compose_succeeded") == 0
+
+
+def test_compose_after_audio_retry_reaches_composed(monkeypatch):
+    """TTS 先失败再 audio-retry 后，POST compose 补跑成片，不重跑主图。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ComposeRetry")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        failed = _shot_by_number(waiting, 2)
+        approved = _approve_waiting_shots(client, project_id)
+        assert approved["status"] == "shots_approved"
+        assert approved["composition_asset_id"] is None
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert retried.status_code == 200
+        ready = _progress(client, project_id)
+        assert ready["status"] == "shots_approved"
+        assert ready["audio_status"] == "ready"
+        run_id = ready["workflow_run"]["id"]
+
+        composed = _compose(client, project_id)
+        assert composed.status_code == 200
+        body = composed.json()
+        assert body["run_status"] == "composed"
+        assert body["composition_asset_id"]
+
+        progress = _progress(client, project_id)
+        assert progress["status"] == "composed"
+        assert progress["workflow_run"]["status"] == "composed"
+        assert progress["current_stage"] == "composed"
+        assert progress["composition_status"] == "ready"
+        assert progress["composition_asset_id"] == body["composition_asset_id"]
+        assert f"{run_id}:compose:gen0" in _idempotency_keys(progress, "compose")
+        assert _event_count(progress["events"], "shots_approved") == 1
+        assert _event_count(progress["events"], "compose_succeeded") == 1
+        asset = client.get(f"/api/v1/assets/{body['composition_asset_id']}")
+        assert asset.status_code == 200
+        assert asset.json()["media_type"] == "composition"
+
+
+def test_compose_composer_failure_returns_200_keeps_shots_approved(monkeypatch):
+    """合成器业务失败返回 HTTP 200，Run 仍 shots_approved，可再 POST。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ComposeBoom")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        failed = _shot_by_number(waiting, 2)
+        _approve_waiting_shots(client, project_id)
+        assert client.post(f"/api/v1/shots/{failed['id']}/audio-retry").status_code == 200
+        ready = _progress(client, project_id)
+        assert ready["status"] == "shots_approved"
+        run_id = ready["workflow_run"]["id"]
+
+        class BoomComposer:
+            def compose(self, *, shots, output_path):
+                del shots, output_path
+                raise RuntimeError("合成器炸掉了")
+
+        monkeypatch.setattr(
+            "ai_video.compose.runtime.get_composer",
+            lambda: BoomComposer(),
+        )
+        failed_compose = _compose(client, project_id)
+        assert failed_compose.status_code == 200
+        body = failed_compose.json()
+        assert body["status"] == "failed"
+        assert body["run_status"] == "shots_approved"
+
+        broken = _progress(client, project_id)
+        assert broken["status"] == "shots_approved"
+        assert broken["workflow_run"]["status"] == "shots_approved"
+        assert broken["composition_status"] == "failed"
+        assert broken["composition_asset_id"] is None
+        assert _event_count(broken["events"], "compose_failed") == 1
+        assert _event_count(broken["events"], "compose_succeeded") == 0
+        assert f"{run_id}:compose:gen0" in _idempotency_keys(broken, "compose")
+
+        from ai_video.compose.mock import MockComposer
+
+        monkeypatch.setattr(
+            "ai_video.compose.runtime.get_composer",
+            lambda: MockComposer(),
+        )
+        recovered = _compose(client, project_id)
+        assert recovered.status_code == 200
+        recovered_body = recovered.json()
+        assert recovered_body["run_status"] == "composed"
+        assert recovered_body["composition_asset_id"]
+        done = _progress(client, project_id)
+        assert done["status"] == "composed"
+        assert done["composition_status"] == "ready"
+        assert f"{run_id}:compose:gen1" in _idempotency_keys(done, "compose")
+        assert _event_count(done["events"], "compose_succeeded") == 1
+        assert _event_count(done["events"], "compose_failed") == 1
+
+
+def test_compose_uncaught_error_returns_500_keeps_shots_approved(monkeypatch):
+    """未捕获异常返回 500，尽量保持 shots_approved。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ComposeCrash")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        failed = _shot_by_number(waiting, 2)
+        _approve_waiting_shots(client, project_id)
+        assert client.post(f"/api/v1/shots/{failed['id']}/audio-retry").status_code == 200
+        ready = _progress(client, project_id)
+        assert ready["status"] == "shots_approved"
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("合成路径未捕获异常")
+
+        monkeypatch.setattr("ai_video.api.routes.compose_if_ready", boom)
+        broken = _compose(client, project_id)
+        assert broken.status_code == 500
+        assert "合成路径未捕获异常" in str(broken.json()["detail"])
+        restored = _progress(client, project_id)
+        assert restored["status"] == "shots_approved"
+        assert restored["workflow_run"]["status"] == "shots_approved"
+        assert restored["status"] != "failed"
+        assert restored["workflow_run"]["status"] != "failed"
+
+
 def test_audio_ready_before_shot_reviews():
     """内容总审后、任何镜头审之前，声音已就绪，且不阻塞 awaiting_shot_review。"""
     app = create_app()

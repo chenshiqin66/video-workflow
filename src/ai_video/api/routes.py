@@ -1,4 +1,5 @@
 import uuid
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -8,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ai_video.api.deps import get_audio_graph, get_graph, get_session
+from ai_video.config import get_settings
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
@@ -25,6 +27,7 @@ from ai_video.domain.models import (
 from ai_video.domain.schemas import (
     ArtifactRead,
     AssetRead,
+    ComposeResponse,
     GenerationJobRead,
     ProgressRead,
     ProjectCreate,
@@ -38,11 +41,13 @@ from ai_video.domain.schemas import (
 )
 from ai_video.domain.services import (
     ActiveRunExistsError,
+    ComposeNotReadyError,
     PartialFailedBlocksNewRunError,
     TerminalProjectBlocksNewRunError,
     TERMINAL_RUN_STATUSES,
     append_event,
     build_progress,
+    compose_if_ready,
     create_project,
     create_review,
     get_active_run,
@@ -509,6 +514,38 @@ def _restore_audio_retry_failure(
     session.commit()
 
 
+def _restore_compose_uncaught(
+    session: Session,
+    run_id: uuid.UUID,
+    error: Exception,
+) -> None:
+    """未捕获异常后尽量保持 shots_approved，并记下 compose_failed。"""
+    session.rollback()
+    run = session.get(WorkflowRun, run_id, populate_existing=True)
+    if run is None:
+        return
+    error_message = str(error) or error.__class__.__name__
+    if run.status != WorkflowRunStatus.SHOTS_APPROVED:
+        set_run_stage(
+            session,
+            run,
+            "shots_approved",
+            WorkflowRunStatus.SHOTS_APPROVED,
+        )
+    append_event(
+        session,
+        project_id=run.project_id,
+        workflow_run_id=run.id,
+        event_type="compose_failed",
+        payload_json={
+            "error": error_message,
+            "error_type": error.__class__.__name__,
+            "operation": "compose",
+        },
+    )
+    session.commit()
+
+
 def _next_media_generation(
     session: Session, run_id: uuid.UUID, shot_number: int
 ) -> int:
@@ -832,6 +869,66 @@ def post_shot_audio_retry(
         ),
         "run_status": run.status.value,
     }
+
+
+@router.post(
+    "/projects/{project_id}/compose",
+    response_model=ComposeResponse,
+    response_model_exclude_none=True,
+)
+def post_compose(project_id: uuid.UUID, session: SessionDep):
+    """补跑成片。不 invoke 主图；与 join_shots 共用 compose_if_ready。"""
+    _project_or_404(session, project_id)
+    run = _latest_run(session, project_id)
+    if run is None or run.status != WorkflowRunStatus.SHOTS_APPROVED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前运行不是 shots_approved，不能合成",
+        )
+
+    run_id = run.id
+    shot_ids = [shot.id for shot in list_shots_for_project(session, project_id)]
+    try:
+        attempt = compose_if_ready(
+            session,
+            project_id=project_id,
+            workflow_run_id=run_id,
+            shot_ids=shot_ids,
+            storage_root=Path(get_settings().storage_root),
+            require_ready=True,
+        )
+        session.commit()
+    except ComposeNotReadyError as error:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error) or "镜头尚未齐套，不能合成",
+        ) from error
+    except Exception as error:
+        try:
+            _restore_compose_uncaught(session, run_id, error)
+        except Exception:
+            session.rollback()
+        error_message = str(error) or error.__class__.__name__
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "message": "合成执行失败",
+                "error": error_message,
+            },
+        ) from error
+
+    session.refresh(run)
+    if attempt.succeeded:
+        return ComposeResponse(
+            composition_asset_id=attempt.asset_id,
+            run_status=run.status.value,
+        )
+    return ComposeResponse(
+        status="failed",
+        run_status=run.status.value,
+        error=attempt.error,
+    )
 
 
 @router.get(

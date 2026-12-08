@@ -173,6 +173,17 @@ class AssetRead(OrmSchema):
     created_at: datetime
 
 
+class ComposeResponse(BaseModel):
+    """POST /compose 的成功或业务失败体。空字段不序列化。"""
+
+    model_config = ConfigDict(exclude_none=True)
+
+    run_status: str
+    composition_asset_id: uuid.UUID | None = None
+    status: str | None = None
+    error: str | None = None
+
+
 class ShotReviewCreate(BaseModel):
     shot_id: uuid.UUID
     decision: ReviewDecisionType
