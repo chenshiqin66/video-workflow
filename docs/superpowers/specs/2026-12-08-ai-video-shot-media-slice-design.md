@@ -1,10 +1,10 @@
 # AI 视频生成系统 — 切片 C：单镜头媒体闭环设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 自检完成，待用户审阅  
+> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-shot-media-slice.md`  
 > **前置：** 切片 A（骨架）、切片 B（内容创作至 `content_approved`）  
 > **依据：** 需求说明书；切片 A/B specs  
-> **Superpowers：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
+> **Superpowers：** brainstorming → design（本文件）→ writing-plans → 实现
 
 ## 1. 目标与范围
 
