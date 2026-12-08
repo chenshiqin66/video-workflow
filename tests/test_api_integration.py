@@ -155,6 +155,26 @@ def _assert_media_bundle(client: TestClient, progress: dict) -> None:
     } == {"approved"}
 
 
+def _assert_audio_bundle(client: TestClient, progress: dict) -> None:
+    """两镜都有对白：每镜 audio Asset ready，progress.audio_status 为 ready。"""
+    assert progress["audio_status"] == "ready"
+    shots = progress["shots"]
+    assert len(shots) >= 2
+    run_id = progress["workflow_run"]["id"]
+    speech_keys = _idempotency_keys(progress, "speech")
+    assert all(":speech:gen" in key for key in speech_keys)
+    for shot in shots:
+        assert shot["audio_status"] == "ready"
+        assert shot["audio_asset_id"]
+        number = shot["shot_number"]
+        assert f"{run_id}:shot{number}:speech:gen0" in speech_keys
+        audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
+        assert audio_asset.status_code == 200
+        body = audio_asset.json()
+        assert body["media_type"] == "audio"
+        assert body["project_id"] == progress["project_id"]
+
+
 def _media_keys(run_id: str, kind: str, generation: int = 0) -> list[str]:
     return [
         f"{run_id}:shot{number}:{kind}:gen{generation}"
@@ -227,6 +247,7 @@ def test_happy_path_reaches_shots_approved():
 
         completed_body = _progress(client, project_id)
         _assert_media_bundle(client, completed_body)
+        _assert_audio_bundle(client, completed_body)
         assert _generation_job_count() > jobs_before
         assert _idempotency_keys(completed_body, "image") == _media_keys(
             run_id, "image"
@@ -269,6 +290,7 @@ def test_happy_path_reaches_shots_approved():
             "video_job_submitted",
             "shot_approved",
             "shots_approved",
+            "speech_job_submitted",
         } <= {event["event_type"] for event in events}
         shot_count = len(completed_body["shots"])
         assert _event_count(events, "content_approved") == 1
@@ -277,6 +299,7 @@ def test_happy_path_reaches_shots_approved():
         assert _event_count(events, "shots_approved") == 1
         assert _event_count(events, "image_job_submitted") == shot_count
         assert _event_count(events, "video_job_submitted") == shot_count
+        assert _event_count(events, "speech_job_submitted") == shot_count
         assert _event_count(events, "image_job_reused") == 0
         assert _event_count(events, "video_job_reused") == 0
         assert "completed" not in {event["event_type"] for event in events}
@@ -1616,6 +1639,79 @@ def test_audio_retry_invoke_failure_restores_failed_without_visual_downgrade(
         assert restored["audio_status"] == "partial_failed"
 
 
+def test_audio_ready_before_shot_reviews():
+    """内容总审后、任何镜头审之前，声音已就绪，且不阻塞 awaiting_shot_review。"""
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioParallel")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["current_stage"] == "await_shot_review"
+        assert waiting["workflow_run"]["status"] == "awaiting_shot_review"
+        assert waiting["audio_status"] == "ready"
+        assert {shot["audio_status"] for shot in waiting["shots"]} <= {
+            "ready",
+            "skipped",
+        }
+        assert {shot["audio_status"] for shot in waiting["shots"]} == {"ready"}
+        assert _event_count(waiting["events"], "shot_approved") == 0
+        assert _event_count(waiting["events"], "shots_approved") == 0
+        run_id = waiting["workflow_run"]["id"]
+        speech_keys = _idempotency_keys(waiting, "speech")
+        assert speech_keys == _media_keys(run_id, "speech")
+        for shot in waiting["shots"]:
+            assert shot["audio_asset_id"]
+            audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
+            assert audio_asset.status_code == 200
+            assert audio_asset.json()["media_type"] == "audio"
+
+
+def test_empty_dialogue_skips_speech_job(monkeypatch):
+    """镜 2 无对白 → audio_status=skipped，不创建 speech Job。"""
+    from ai_video.agents.runtime import run_content_step as original
+
+    def wrapped(**kwargs):
+        content = original(**kwargs)
+        if kwargs.get("role") == "storyboard":
+            content = dict(content)
+            shots = [dict(shot) for shot in content["shots"]]
+            shots[1]["dialogue_ref"] = None
+            content["shots"] = shots
+        return content
+
+    monkeypatch.setattr("ai_video.workflow.nodes.run_content_step", wrapped)
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "EmptyDialogue")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        first = _shot_by_number(waiting, 1)
+        second = _shot_by_number(waiting, 2)
+        assert first["audio_status"] == "ready"
+        assert first["audio_asset_id"]
+        assert second["audio_status"] == "skipped"
+        assert second["audio_asset_id"] is None
+        assert waiting["audio_status"] == "ready"
+        assert waiting["status"] == "awaiting_shot_review"
+        speech_keys = _idempotency_keys(waiting, "speech")
+        assert speech_keys == [f"{run_id}:shot1:speech:gen0"]
+        assert f"{run_id}:shot2:speech:gen0" not in speech_keys
+        assert _event_count(waiting["events"], "audio_skipped") == 1
+
+        for shot in waiting["shots"]:
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        _assert_media_bundle(client, completed)
+        assert completed["audio_status"] == "ready"
+        assert _shot_by_number(completed, 2)["audio_status"] == "skipped"
+        assert _idempotency_keys(completed, "speech") == [
+            f"{run_id}:shot1:speech:gen0"
+        ]
+
+
 def test_media_max_concurrency_one_still_reaches_shots_approved(monkeypatch):
     """MEDIA_MAX_CONCURRENCY=1 时两镜仍能汇合，且提交不会超过 1 路。"""
     from ai_video.config import get_settings
@@ -1753,3 +1849,44 @@ def test_real_media_reaches_shots_approved():
             )
             assert approved.status_code == 200
         _assert_media_bundle(client, _progress(client, project_id))
+
+
+@pytest.mark.audio
+def test_real_tts_reaches_shots_approved_with_audio():
+    if os.environ.get("AUDIO_MODE", "mock") != "real":
+        pytest.skip(
+            "默认跳过真 TTS。设置 AUDIO_MODE=real 且配置 AUDIO_API_* 后再运行。"
+        )
+    missing = [
+        name
+        for name in ("AUDIO_API_KEY", "AUDIO_API_BASE_URL")
+        if not os.environ.get(name)
+    ]
+    if missing:
+        pytest.skip("真 TTS 缺少配置：" + ", ".join(missing))
+
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "RealAudio")
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["audio_status"] in {"ready", "skipped"}
+        assert {shot["audio_status"] for shot in waiting["shots"]} <= {
+            "ready",
+            "skipped",
+        }
+        for shot in waiting["shots"]:
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        _assert_media_bundle(client, completed)
+        assert completed["audio_status"] in {"ready", "skipped"}
+        speech_keys = _idempotency_keys(completed, "speech")
+        assert all(":speech:gen" in key for key in speech_keys)
+        for shot in completed["shots"]:
+            if shot["audio_status"] != "ready":
+                continue
+            assert shot["audio_asset_id"]
+            audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
+            assert audio_asset.status_code == 200
+            assert audio_asset.json()["media_type"] == "audio"
