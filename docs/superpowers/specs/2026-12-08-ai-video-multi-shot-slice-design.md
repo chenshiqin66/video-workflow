@@ -1,10 +1,10 @@
 # AI 视频生成系统 — 切片 D：多镜并行与限流设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 自检完成，待用户审阅  
+> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-multi-shot-slice.md`  
 > **前置：** 切片 A（骨架）、切片 B（内容链）、切片 C（单镜媒体闭环，终态曾为 `shot_approved`）  
 > **依据：** 需求说明书 Phase 4 主体；切片 C spec  
-> **Superpowers：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
+> **Superpowers：** brainstorming → design（本文件）→ writing-plans → 实现
 
 ## 1. 目标与范围
 
