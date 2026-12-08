@@ -17,7 +17,7 @@ SessionLocal: sessionmaker[Session] | None = None
 def get_engine():
     global _engine, SessionLocal
     if _engine is None:
-        _engine = create_engine(get_settings().database_url, pool_pre_ping=True)
+        _engine = create_engine(get_settings().database_url, pool_pre_ping=True, connect_args={'connect_timeout': 10})
         SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
     return _engine
 
