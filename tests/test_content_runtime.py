@@ -89,6 +89,25 @@ class InvalidStoryProvider:
         return {"schema_version": "1"}
 
 
+class RetryingStoryProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def generate_json(self, *, system: str, user: str, schema_name: str) -> dict:
+        self.calls += 1
+        if self.calls == 1:
+            return {"schema_version": "1"}
+        return {
+            "schema_version": "1",
+            "source_prompt": "猫",
+            "title": "猫的旅行",
+            "premise": "一只猫踏上旅途",
+            "conflict": "它迷失了方向",
+            "beats": ["出发", "迷路", "回家"],
+            "emotional_arc": "好奇到不安再到安心",
+        }
+
+
 def test_runtime_validates_provider_output():
     with pytest.raises(ValueError, match="story"):
         run_content_step(
@@ -97,3 +116,17 @@ def test_runtime_validates_provider_output():
             upstream_artifacts=[],
             provider=InvalidStoryProvider(),
         )
+
+
+def test_runtime_retries_after_schema_validation_failure():
+    provider = RetryingStoryProvider()
+
+    output = run_content_step(
+        role="story",
+        source_prompt="猫",
+        upstream_artifacts=[],
+        provider=provider,
+    )
+
+    assert output["title"] == "猫的旅行"
+    assert provider.calls == 2

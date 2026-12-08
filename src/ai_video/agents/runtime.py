@@ -66,15 +66,20 @@ def run_content_step(
         ensure_ascii=False,
         default=str,
     )
-    raw_output = (provider or get_provider()).generate_json(
-        system=system,
-        user=user,
-        schema_name=role,
-    )
+    content_provider = provider or get_provider()
+    validation_error: ValidationError | None = None
+    for _ in range(2):
+        raw_output = content_provider.generate_json(
+            system=system,
+            user=user,
+            schema_name=role,
+        )
+        try:
+            validated = schema.model_validate(raw_output)
+        except ValidationError as exc:
+            validation_error = exc
+            continue
+        return validated.model_dump(mode="json")
 
-    try:
-        validated = schema.model_validate(raw_output)
-    except ValidationError as exc:
-        raise ValueError(f"{role} Provider 输出未通过结构校验") from exc
-    return validated.model_dump(mode="json")
+    raise ValueError(f"{role} Provider 输出未通过结构校验") from validation_error
 
