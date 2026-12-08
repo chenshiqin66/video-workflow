@@ -1,13 +1,19 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, PlainTextResponse
 
 from ai_video.api.routes import router
 from ai_video.config import get_settings
 from ai_video.db import SessionLocal, init_db
 from ai_video.workflow.graph import build_graph, compile_audio_branch, make_checkpointer
 from ai_video.workflow.nodes import WorkflowNodes
+
+
+def web_dist_dir() -> Path:
+    return Path(__file__).resolve().parents[3] / "apps" / "web" / "dist"
 
 
 @asynccontextmanager
@@ -30,6 +36,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     application = FastAPI(title="AI Video API", lifespan=lifespan)
     application.include_router(router)
+
+    @application.get("/{full_path:path}")
+    def spa_fallback(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        dist = web_dist_dir()
+        candidate = dist / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        index = dist / "index.html"
+        if index.is_file():
+            return FileResponse(index)
+        return PlainTextResponse("前端未构建")
+
     return application
 
 
