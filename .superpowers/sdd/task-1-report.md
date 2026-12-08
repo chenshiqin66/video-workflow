@@ -1,3 +1,35 @@
+# Task 1 实施报告：枚举、配置与 Review schema
+
+## 状态
+
+已完成。
+
+## 实现内容
+
+- 为项目和工作流增加 `CONTENT_APPROVED` 状态。
+- 增加 `RESEARCH`、`STORY_OUTLINE`、`SCRIPT`、`DIALOGUE`、`STORYBOARD` 产物类型，并保留兼容用的 `CONTENT_BUNDLE`。
+- 增加内容 LLM 模式、密钥、Base URL 和模型配置；模式仅允许 `mock` 或 `real`。
+- 为 `ReviewCreate` 增加 `redo_from`，拒绝审核时强制填写，并限制为任务指定的六个阶段。
+- 更新 `.env.example` 和既有拒绝审核 API 用例。
+
+## TDD 记录
+
+1. 先新增 `tests/test_content_enums_config.py`。
+2. RED：5 个测试均按预期失败，原因分别是枚举、配置字段和校验尚不存在。
+3. GREEN：完成最小实现后，目标测试 5/5 通过。
+4. 补全六个允许阶段的参数化覆盖后，全量测试 34/34 通过。
+
+## 验证
+
+- `.\.venv\Scripts\python.exe -m pytest -v`：34 passed。
+- `git diff --check`：通过。
+- IDE lint：无错误。
+
+## 自审与关注点
+
+- 实现范围与 brief 一致，未移除旧 `CONTENT_BUNDLE` 路径。
+- 首次全量测试暴露既有事件排序在时间戳相同时可能不稳定；复跑通过，本任务未越界修改该逻辑。后续可用单调序号或确定性创建顺序消除该隐患。
+- 当前任务只定义并校验 `redo_from`；其在后续工作流中的实际回退语义应由 Slice B 后续任务接入。
 # Task 1 Report: Scaffold, Compose Postgres, Config, DB Bootstrap
 
 ## Status

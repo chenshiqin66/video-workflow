@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,6 +12,10 @@ class Settings(BaseSettings):
     storage_root: str = "./storage"
     app_host: str = "127.0.0.1"
     app_port: int = 8000
+    content_llm_mode: Literal["mock", "real"] = "mock"
+    content_llm_api_key: str = ""
+    content_llm_base_url: str = "https://api.openai.com/v1"
+    content_llm_model: str = "gpt-4o-mini"
 
 
 @lru_cache

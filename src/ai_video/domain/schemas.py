@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_video.domain.enums import (
     ArtifactStatus,
@@ -104,3 +104,20 @@ class ProgressRead(BaseModel):
 class ReviewCreate(BaseModel):
     decision: ReviewDecisionType
     comment: str | None = None
+    redo_from: str | None = None
+
+    @model_validator(mode="after")
+    def validate_redo_from(self) -> "ReviewCreate":
+        allowed_stages = {
+            "brief",
+            "research",
+            "story",
+            "script",
+            "dialogue",
+            "storyboard",
+        }
+        if self.redo_from is not None and self.redo_from not in allowed_stages:
+            raise ValueError(f"redo_from must be one of {sorted(allowed_stages)}")
+        if self.decision == ReviewDecisionType.REJECT and self.redo_from is None:
+            raise ValueError("redo_from is required when decision is reject")
+        return self

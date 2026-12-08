@@ -186,7 +186,11 @@ def test_reject_then_approve_via_api():
 
         rejected = client.post(
             f"/api/v1/projects/{project_id}/reviews",
-            json={"decision": "reject", "comment": "重写结尾"},
+            json={
+                "decision": "reject",
+                "comment": "重写结尾",
+                "redo_from": "story",
+            },
         )
         assert rejected.status_code == 200
 
