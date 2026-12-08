@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command, interrupt
 from sqlalchemy.orm import Session
 
@@ -13,6 +14,7 @@ from ai_video.agents.mock_runtime import (
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    GenerationJobStatus,
     WorkflowRunStatus,
 )
 from ai_video.domain.models import GenerationJob, Project, WorkflowRun
@@ -68,8 +70,19 @@ class WorkflowNodes:
             raise ValueError(f"工作流 thread_id 非法：{run.thread_id}")
         return project, run
 
-    def create_or_load_context(self, state: GraphState) -> dict:
+    def create_or_load_context(
+        self,
+        state: GraphState,
+        config: RunnableConfig,
+    ) -> dict:
         project_id, run_id = self._ids(state)
+        configured_thread_id = config.get("configurable", {}).get("thread_id")
+        expected_thread_id = str(run_id)
+        if configured_thread_id != expected_thread_id:
+            raise ValueError(
+                "LangGraph configurable.thread_id 与 workflow_run_id 不匹配："
+                f"期望 {expected_thread_id}，实际 {configured_thread_id!r}"
+            )
         with self.session_factory() as session, session.begin():
             _, run = self._load_context(session, project_id, run_id)
             set_run_stage(
@@ -252,12 +265,6 @@ class WorkflowNodes:
         job_id = uuid.UUID(state["media_job_id"])
         with self.session_factory() as session, session.begin():
             _, run = self._load_context(session, project_id, run_id)
-            set_run_stage(
-                session,
-                run,
-                "await_media_completion",
-                WorkflowRunStatus.RUNNING,
-            )
             job = session.get(GenerationJob, job_id)
             if (
                 job is None
@@ -265,6 +272,14 @@ class WorkflowNodes:
                 or job.workflow_run_id != run_id
             ):
                 raise ValueError(f"媒体任务不存在或不属于当前运行：{job_id}")
+            if job.status == GenerationJobStatus.SUCCEEDED:
+                return {}
+            set_run_stage(
+                session,
+                run,
+                "await_media_completion",
+                WorkflowRunStatus.RUNNING,
+            )
 
             output_path = (
                 self.storage_root

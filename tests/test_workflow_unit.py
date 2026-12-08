@@ -14,7 +14,12 @@ from ai_video.domain.enums import (
     GenerationJobStatus,
     ProjectStatus,
 )
-from ai_video.domain.models import Artifact, GenerationJob, WorkflowRun
+from ai_video.domain.models import (
+    Artifact,
+    GenerationJob,
+    WorkflowEvent,
+    WorkflowRun,
+)
 from ai_video.domain.services import create_project, get_project, start_run
 from ai_video.workflow.graph import build_graph
 from ai_video.workflow.nodes import WorkflowNodes
@@ -42,6 +47,26 @@ def _create_run():
         return project.id, run.id, run.thread_id
     finally:
         session.close()
+
+
+def test_context_load_rejects_mismatched_config_thread_id(storage_root):
+    project_id, run_id, _ = _create_run()
+    graph = build_graph(
+        InMemorySaver(),
+        session_factory=SessionLocal,
+        storage_root=storage_root,
+    )
+    config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    with pytest.raises(
+        ValueError,
+        match=r"configurable\.thread_id 与 workflow_run_id 不匹配",
+    ):
+        graph.invoke(
+            {"project_id": str(project_id), "workflow_run_id": str(run_id)},
+            config=config,
+            version="v2",
+        )
 
 
 def test_happy_path_with_interrupt(storage_root):
@@ -167,3 +192,32 @@ def test_submit_mock_media_job_is_idempotent(storage_root):
             )
         )
         assert len(jobs) == 1
+
+
+def test_await_media_completion_is_idempotent_on_replay(storage_root):
+    project_id, run_id, _ = _create_run()
+    nodes = WorkflowNodes(
+        session_factory=SessionLocal,
+        storage_root=storage_root,
+    )
+    state = {
+        "project_id": str(project_id),
+        "workflow_run_id": str(run_id),
+    }
+    state.update(nodes.submit_mock_media_job(state))
+
+    nodes.await_media_completion(state)
+    nodes.await_media_completion(state)
+
+    with SessionLocal() as session:
+        job = session.get(GenerationJob, uuid.UUID(state["media_job_id"]))
+        completed_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "media_job_completed",
+                )
+            )
+        )
+        assert job.status == GenerationJobStatus.SUCCEEDED
+        assert len(completed_events) == 1

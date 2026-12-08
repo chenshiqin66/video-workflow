@@ -39,3 +39,17 @@
 - 驳回后旧内容标记为 `superseded`，新版本保留审核意见。
 - `await_media_completion` 不创建任务，只加载已有任务、幂等写占位文件并标记成功。
 - 未发现阻塞项；本任务未覆盖后续 API 层写入 `ReviewDecision` 的职责。
+
+## Important review findings 修复
+
+- `create_or_load_context` 现在读取 LangGraph `RunnableConfig`，强制校验
+  `configurable.thread_id == str(workflow_run_id)`；不匹配时在任何数据库副作用前抛出明确错误。
+- `await_media_completion` 检测到媒体任务已为 `SUCCEEDED` 时直接返回，不重复写入占位文件、
+  更新任务或追加 `media_job_completed` 事件。
+- 新增 thread_id 不匹配测试，以及媒体完成节点连续执行两次仅产生一个完成事件的重放测试。
+
+## 修复验证
+
+- `.venv\Scripts\python.exe -m pytest tests/test_workflow_unit.py -v`：5 passed。
+- `.venv\Scripts\python.exe -m pytest tests -v`：14 passed。
+- IDE lint：无错误。
