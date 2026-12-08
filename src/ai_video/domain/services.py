@@ -969,10 +969,13 @@ def preview_video_asset_id_for_shot(
     if job is None:
         return None
     asset = session.scalar(
-        select(Asset).where(
+        select(Asset)
+        .where(
             Asset.created_by_job_id == job.id,
             Asset.media_type == MediaType.VIDEO,
         )
+        .order_by(Asset.created_at.desc(), Asset.id.desc())
+        .limit(1)
     )
     return None if asset is None else asset.id
 
