@@ -1,28 +1,28 @@
-# AI Video Skeleton Slice (A) Implementation Plan
+# AI 视频骨架切片（A）实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **供智能体工作者使用：** REQUIRED SUB-SKILL：使用 superpowers:subagent-driven-development（推荐）或 superpowers:executing-plans，逐项实施本计划。步骤使用 checkbox（`- [ ]`）语法进行跟踪。
 
-**Goal:** Build a thin vertical slice that proves LangGraph orchestration, Postgres checkpointer persistence, human-review interrupt/resume, and idempotent mock media job submission — exposed only via FastAPI + pytest.
+**目标：** 构建一个精简的垂直切片，用于验证 LangGraph 编排、Postgres checkpointer 持久化、人工审核中断/恢复，以及幂等的模拟媒体任务提交；仅通过 FastAPI + pytest 对外呈现。
 
-**Architecture:** One installable Python package `ai_video` (maps to the design’s logical modules). FastAPI starts/resumes a LangGraph main graph backed by `PostgresSaver`. Business facts live in SQLAlchemy tables in the same Postgres instance; Graph State stores IDs only. Content and media steps are deterministic mocks. No frontend, Redis, or real providers.
+**架构：** 使用一个可安装的 Python 包 `ai_video`（映射到设计中的逻辑模块）。FastAPI 启动/恢复由 `PostgresSaver` 支持的 LangGraph 主图。业务事实存储在同一 Postgres 实例的 SQLAlchemy 表中；Graph State 仅存储 ID。内容和媒体步骤使用确定性的模拟实现。不包含前端、Redis 或真实服务提供商。
 
-**Tech Stack:** Python 3.12+, FastAPI, SQLAlchemy 2.x + psycopg, LangGraph + `langgraph-checkpoint-postgres`, Pydantic v2, pytest, Docker Compose (Postgres only), uv for packaging.
+**技术栈：** Python 3.12+、FastAPI、SQLAlchemy 2.x + psycopg、LangGraph + `langgraph-checkpoint-postgres`、Pydantic v2、pytest、Docker Compose（仅 Postgres），使用 uv 进行包管理。
 
-## Global Constraints
+## 全局约束
 
-- Scope = design spec `docs/superpowers/specs/2026-12-08-ai-video-skeleton-slice-design.md` only; no frontend, Redis, MinIO, real LLM/providers, Shot/Asset/Composition tables.
+- 范围仅限设计规范 `docs/superpowers/specs/2026-12-08-ai-video-skeleton-slice-design.md`；不包含前端、Redis、MinIO、真实 LLM/服务提供商，以及 Shot/Asset/Composition 表。
 - `thread_id == str(workflow_run.id)`.
-- One active WorkflowRun per project; duplicate `POST /runs` → HTTP 409 with existing run id.
-- Reviews accepted only when run status is `awaiting_review`; else 409.
-- Terminal happy-path status: `ready_for_compose`.
-- `submit_mock_media_job` and `await_media_completion` must be separate nodes; submit uses unique `idempotency_key`.
-- No auth in this slice.
-- TDD: failing test → implement → pass → commit per task.
-- Official LangGraph interrupt semantics: on resume, the interrupted **node restarts from the beginning**; keep side effects after `interrupt()` or behind idempotent guards.
+- 每个项目只能有一个活动的 WorkflowRun；重复调用 `POST /runs` → 返回 HTTP 409，并携带现有 run id。
+- 仅当运行状态为 `awaiting_review` 时接受审核；否则返回 409。
+- 正常路径的终态：`ready_for_compose`。
+- `submit_mock_media_job` 与 `await_media_completion` 必须是独立节点；提交时使用唯一的 `idempotency_key`。
+- 本切片不包含身份认证。
+- TDD：每个任务均遵循测试失败 → 实现 → 测试通过 → 提交。
+- LangGraph 官方中断语义：恢复时，被中断的**节点会从头重新执行**；应将副作用放在 `interrupt()` 之后，或置于幂等保护之后。
 
 ---
 
-## File Structure
+## 文件结构
 
 ```text
 pyproject.toml
@@ -62,33 +62,33 @@ tests/
 storage/.gitkeep
 ```
 
-Responsibility notes:
-- `domain/services.py` owns business writes and idempotent job creation.
-- `workflow/nodes.py` calls services; does not embed SQL.
-- `api/routes.py` is thin HTTP adaptation.
-- Tests talk to real Postgres from Compose (integration) plus pure unit tests where noted.
+职责说明：
+- `domain/services.py` 负责业务写入和幂等任务创建。
+- `workflow/nodes.py` 调用服务，不内嵌 SQL。
+- `api/routes.py` 仅负责轻量的 HTTP 适配。
+- 除特别注明的纯单元测试外，测试会连接 Compose 提供的真实 Postgres（集成测试）。
 
 ---
 
-### Task 1: Scaffold, Compose Postgres, Config, DB Bootstrap
+### 任务 1：项目脚手架、Compose Postgres、配置与数据库初始化
 
-**Files:**
-- Create: `pyproject.toml`
-- Create: `.gitignore`
-- Create: `.env.example`
-- Create: `README.md`
-- Create: `infra/docker/docker-compose.yml`
-- Create: `src/ai_video/__init__.py`
-- Create: `src/ai_video/config.py`
-- Create: `src/ai_video/db.py`
-- Create: `storage/.gitkeep`
-- Test: `tests/test_health_db.py`
+**文件：**
+- 创建：`pyproject.toml`
+- 创建：`.gitignore`
+- 创建：`.env.example`
+- 创建：`README.md`
+- 创建：`infra/docker/docker-compose.yml`
+- 创建：`src/ai_video/__init__.py`
+- 创建：`src/ai_video/config.py`
+- 创建：`src/ai_video/db.py`
+- 创建：`storage/.gitkeep`
+- 测试：`tests/test_health_db.py`
 
-**Interfaces:**
-- Consumes: none
-- Produces: `Settings` via `get_settings()`; `get_engine()`, `SessionLocal`, `init_db()`; Compose Postgres on `localhost:5432`
+**接口：**
+- 输入：无
+- 产出：通过 `get_settings()` 提供 `Settings`；提供 `get_engine()`、`SessionLocal`、`init_db()`；Compose Postgres 运行于 `localhost:5432`
 
-- [ ] **Step 1: Write failing test for settings + DB connect**
+- [ ] **步骤 1：编写设置与数据库连接的失败测试**
 
 ```python
 # tests/test_health_db.py
@@ -108,12 +108,12 @@ def test_init_db_connects():
         assert conn.execute(text("SELECT 1")).scalar() == 1
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **步骤 2：运行测试，确认测试失败**
 
-Run: `pytest tests/test_health_db.py -v`  
-Expected: FAIL (`ModuleNotFoundError: ai_video` or missing files)
+运行：`pytest tests/test_health_db.py -v`  
+预期：FAIL（`ModuleNotFoundError: ai_video` 或缺少文件）
 
-- [ ] **Step 3: Create project files**
+- [ ] **步骤 3：创建项目文件**
 
 `pyproject.toml`:
 
@@ -270,11 +270,11 @@ def get_session() -> Generator[Session, None, None]:
 __version__ = "0.1.0"
 ```
 
-`storage/.gitkeep`: empty file.
+`storage/.gitkeep`：空文件。
 
-`README.md` minimal: how to `docker compose -f infra/docker/docker-compose.yml up -d`, copy `.env.example` → `.env`, `uv sync --extra dev` (or `pip install -e ".[dev]"`), `pytest`.
+`README.md` 保持最简：说明如何运行 `docker compose -f infra/docker/docker-compose.yml up -d`、复制 `.env.example` → `.env`、执行 `uv sync --extra dev`（或 `pip install -e ".[dev]"`）以及 `pytest`。
 
-- [ ] **Step 4: Start Postgres and install package**
+- [ ] **步骤 4：启动 Postgres 并安装包**
 
 ```bash
 docker compose -f infra/docker/docker-compose.yml up -d
@@ -283,12 +283,12 @@ uv sync --extra dev
 # OR: python -m venv .venv && .venv/Scripts/pip install -e ".[dev]"
 ```
 
-- [ ] **Step 5: Run test to verify it passes**
+- [ ] **步骤 5：运行测试，确认测试通过**
 
-Run: `pytest tests/test_health_db.py -v`  
-Expected: PASS
+运行：`pytest tests/test_health_db.py -v`  
+预期：PASS
 
-- [ ] **Step 6: Commit**
+- [ ] **步骤 6：提交**
 
 ```bash
 git add pyproject.toml .gitignore .env.example README.md infra/docker/docker-compose.yml src/ai_video/__init__.py src/ai_video/config.py src/ai_video/db.py storage/.gitkeep tests/test_health_db.py
@@ -297,21 +297,21 @@ git commit -m "chore: scaffold project, postgres compose, and db settings"
 
 ---
 
-### Task 2: Domain Enums, Models, Schemas
+### 任务 2：领域枚举、模型与 Schema
 
-**Files:**
-- Create: `src/ai_video/domain/__init__.py`
-- Create: `src/ai_video/domain/enums.py`
-- Create: `src/ai_video/domain/models.py`
-- Create: `src/ai_video/domain/schemas.py`
-- Modify: `src/ai_video/db.py` (`init_db` creates tables)
-- Test: `tests/test_domain_models.py`
+**文件：**
+- 创建：`src/ai_video/domain/__init__.py`
+- 创建：`src/ai_video/domain/enums.py`
+- 创建：`src/ai_video/domain/models.py`
+- 创建：`src/ai_video/domain/schemas.py`
+- 修改：`src/ai_video/db.py`（由 `init_db` 创建数据表）
+- 测试：`tests/test_domain_models.py`
 
-**Interfaces:**
-- Consumes: `Base` from `ai_video.db`
-- Produces: ORM models `Project`, `WorkflowRun`, `Artifact`, `GenerationJob`, `ReviewDecision`, `WorkflowEvent`; enums listed below; Pydantic create/read schemas
+**接口：**
+- 输入：来自 `ai_video.db` 的 `Base`
+- 产出：ORM 模型 `Project`、`WorkflowRun`、`Artifact`、`GenerationJob`、`ReviewDecision`、`WorkflowEvent`；下列枚举；Pydantic 创建/读取 Schema
 
-- [ ] **Step 1: Write failing model persistence test**
+- [ ] **步骤 1：编写模型持久化的失败测试**
 
 ```python
 # tests/test_domain_models.py
@@ -353,12 +353,12 @@ def test_create_project_and_artifact():
         session.close()
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **步骤 2：运行测试，确认测试失败**
 
-Run: `pytest tests/test_domain_models.py -v`  
-Expected: FAIL (missing domain modules)
+运行：`pytest tests/test_domain_models.py -v`  
+预期：FAIL（缺少领域模块）
 
-- [ ] **Step 3: Implement enums, models, schemas, create_all**
+- [ ] **步骤 3：实现枚举、模型、Schema 与 create_all**
 
 `src/ai_video/domain/enums.py`:
 
@@ -408,7 +408,7 @@ class ReviewDecisionType(str, enum.Enum):
     REJECT = "reject"
 ```
 
-`src/ai_video/domain/models.py` — SQLAlchemy 2.0 mapped classes with UUID PKs, timestamps (`created_at`/`updated_at` where applicable), JSON columns for `content_json` / `payload_json`, unique constraint on `GenerationJob.idempotency_key`, FK `project_id` / `workflow_run_id` as specified in the design. Include fields:
+`src/ai_video/domain/models.py`——使用 SQLAlchemy 2.0 映射类，包含 UUID 主键、时间戳（适用时使用 `created_at`/`updated_at`）、`content_json`/`payload_json` 的 JSON 列、`GenerationJob.idempotency_key` 的唯一约束，以及设计中规定的外键 `project_id`/`workflow_run_id`。包含以下字段：
 
 - Project: id, title, source_prompt, status, target_duration, aspect_ratio, resolution, frame_rate, language, created_at, updated_at
 - WorkflowRun: id, project_id, thread_id, status, current_stage, started_at, finished_at, last_error
@@ -417,9 +417,9 @@ class ReviewDecisionType(str, enum.Enum):
 - ReviewDecision: id, project_id, workflow_run_id, target_type, target_id, decision, comment, created_at
 - WorkflowEvent: id, project_id, workflow_run_id, event_type, payload_json, created_at
 
-`src/ai_video/domain/schemas.py` — Pydantic models: `ProjectCreate`, `ProjectRead`, `ProgressRead`, `ReviewCreate`, `ArtifactRead`, `GenerationJobRead`, `WorkflowEventRead`, `WorkflowRunRead`.
+`src/ai_video/domain/schemas.py`——Pydantic 模型：`ProjectCreate`、`ProjectRead`、`ProgressRead`、`ReviewCreate`、`ArtifactRead`、`GenerationJobRead`、`WorkflowEventRead`、`WorkflowRunRead`。
 
-Update `init_db()`:
+更新 `init_db()`：
 
 ```python
 def init_db() -> None:
@@ -429,12 +429,12 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **步骤 4：运行测试，确认测试通过**
 
-Run: `pytest tests/test_domain_models.py -v`  
-Expected: PASS
+运行：`pytest tests/test_domain_models.py -v`  
+预期：PASS
 
-- [ ] **Step 5: Commit**
+- [ ] **步骤 5：提交**
 
 ```bash
 git add src/ai_video/domain tests/test_domain_models.py src/ai_video/db.py
@@ -443,31 +443,31 @@ git commit -m "feat: add domain enums, ORM models, and schemas"
 
 ---
 
-### Task 3: Domain Services (Project, Artifact, Job, Review, Events)
+### 任务 3：领域服务（项目、产物、任务、审核、事件）
 
-**Files:**
-- Create: `src/ai_video/domain/services.py`
-- Test: `tests/test_domain_services.py`
+**文件：**
+- 创建：`src/ai_video/domain/services.py`
+- 测试：`tests/test_domain_services.py`
 
-**Interfaces:**
-- Consumes: ORM models + enums; `Session`
-- Produces:
+**接口：**
+- 输入：ORM 模型、枚举和 `Session`
+- 产出：
   - `create_project(session, title, source_prompt) -> Project`
   - `get_project(session, project_id) -> Project | None`
-  - `start_run(session, project_id) -> WorkflowRun`  # raises `ActiveRunExistsError` if active exists
+  - `start_run(session, project_id) -> WorkflowRun`  # 若活动运行已存在，则抛出 `ActiveRunExistsError`
   - `get_active_run(session, project_id) -> WorkflowRun | None`
   - `set_run_stage(session, run, stage, status)`
   - `create_artifact(...)` / `list_artifacts` / `get_artifact`
   - `supersede_pending_content(session, project_id)`
   - `create_review(session, ...) -> ReviewDecision`
-  - `get_or_create_mock_media_job(session, *, project_id, workflow_run_id, idempotency_key) -> tuple[GenerationJob, bool]`  # bool created
+  - `get_or_create_mock_media_job(session, *, project_id, workflow_run_id, idempotency_key) -> tuple[GenerationJob, bool]`  # bool 表示是否新建
   - `mark_job_succeeded(session, job, result_uri)`
   - `append_event(session, ...)`
   - `build_progress(session, project_id) -> ProgressRead`
 
-Active run statuses: `running`, `awaiting_review` (not terminal). Terminal: `ready_for_compose`, `failed`.
+活动运行状态：`running`、`awaiting_review`（非终态）。终态：`ready_for_compose`、`failed`。
 
-- [ ] **Step 1: Write failing service tests**
+- [ ] **步骤 1：编写服务的失败测试**
 
 ```python
 # tests/test_domain_services.py
@@ -523,25 +523,25 @@ def test_job_idempotent(session):
     assert job1.status == GenerationJobStatus.SUBMITTED
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **步骤 2：运行测试，确认测试失败**
 
-Run: `pytest tests/test_domain_services.py -v`  
-Expected: FAIL (services missing)
+运行：`pytest tests/test_domain_services.py -v`  
+预期：FAIL（缺少服务）
 
-- [ ] **Step 3: Implement `services.py`**
+- [ ] **步骤 3：实现 `services.py`**
 
-Implement the functions listed in Interfaces. Rules:
+实现“接口”中列出的函数。规则如下：
 
-- `start_run`: create `WorkflowRun` with `id=uuid4()`, `thread_id=str(id)`, status `running`, stage `create_or_load_context`; set project status `running`; append event `run_started`.
-- `get_or_create_mock_media_job`: if key exists return `(job, False)`; else create with `provider="mock"`, `provider_task_id=f"mock-{uuid4()}"`, status `submitted`, `job_type="mock_video"`, then optionally advance to `running` in same call or leave for await node — **for this slice, create as `submitted`**; await node marks succeeded.
-- Raise `ActiveRunExistsError` (custom exception in same module).
+- `start_run`：创建 `WorkflowRun`，设置 `id=uuid4()`、`thread_id=str(id)`、状态 `running`、阶段 `create_or_load_context`；将项目状态设为 `running`；追加事件 `run_started`。
+- `get_or_create_mock_media_job`：如果 key 已存在，返回 `(job, False)`；否则创建任务，设置 `provider="mock"`、`provider_task_id=f"mock-{uuid4()}"`、状态 `submitted`、`job_type="mock_video"`，随后可在同一次调用中推进到 `running`，也可留给等待节点处理——**本切片创建时保持为 `submitted`**；由等待节点标记成功。
+- 抛出 `ActiveRunExistsError`（定义在同一模块中的自定义异常）。
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [ ] **步骤 4：运行测试，确认测试通过**
 
-Run: `pytest tests/test_domain_services.py -v`  
-Expected: PASS
+运行：`pytest tests/test_domain_services.py -v`  
+预期：PASS
 
-- [ ] **Step 5: Commit**
+- [ ] **步骤 5：提交**
 
 ```bash
 git add src/ai_video/domain/services.py tests/test_domain_services.py
@@ -550,20 +550,20 @@ git commit -m "feat: add domain services with active-run and job idempotency"
 
 ---
 
-### Task 4: Mock Agent Runtime
+### 任务 4：模拟 Agent 运行时
 
-**Files:**
-- Create: `src/ai_video/agents/__init__.py`
-- Create: `src/ai_video/agents/mock_runtime.py`
-- Test: `tests/test_mock_agents.py`
+**文件：**
+- 创建：`src/ai_video/agents/__init__.py`
+- 创建：`src/ai_video/agents/mock_runtime.py`
+- 测试：`tests/test_mock_agents.py`
 
-**Interfaces:**
-- Consumes: `source_prompt: str`, optional `revision_note: str | None`
-- Produces:
+**接口：**
+- 输入：`source_prompt: str`，以及可选的 `revision_note: str | None`
+- 产出：
   - `build_creative_brief(source_prompt: str) -> dict`
   - `build_content_bundle(brief: dict, revision_note: str | None = None) -> dict`
 
-- [ ] **Step 1: Write failing tests**
+- [ ] **步骤 1：编写失败测试**
 
 ```python
 # tests/test_mock_agents.py
@@ -584,18 +584,18 @@ def test_content_bundle_revision_note():
     assert "story" in bundle and "script" in bundle
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **步骤 2：运行测试，确认测试失败**
 
-Run: `pytest tests/test_mock_agents.py -v`  
-Expected: FAIL
+运行：`pytest tests/test_mock_agents.py -v`  
+预期：FAIL
 
-- [ ] **Step 3: Implement mock fixtures**
+- [ ] **步骤 3：实现模拟 fixture**
 
-Return deterministic dicts (no randomness required). Include `schema_version: "1"`.
+返回确定性的字典（无需随机性）。包含 `schema_version: "1"`。
 
-- [ ] **Step 4: Run tests — expect PASS**
+- [ ] **步骤 4：运行测试——预期 PASS**
 
-- [ ] **Step 5: Commit**
+- [ ] **步骤 5：提交**
 
 ```bash
 git add src/ai_video/agents tests/test_mock_agents.py
@@ -604,24 +604,24 @@ git commit -m "feat: add mock creative brief and content bundle fixtures"
 
 ---
 
-### Task 5: LangGraph Main Graph (Interrupt, Reject Loop, Idempotent Media)
+### 任务 5：LangGraph 主图（中断、驳回循环、幂等媒体处理）
 
-**Files:**
-- Create: `src/ai_video/workflow/__init__.py`
-- Create: `src/ai_video/workflow/state.py`
-- Create: `src/ai_video/workflow/nodes.py`
-- Create: `src/ai_video/workflow/graph.py`
-- Test: `tests/test_workflow_unit.py`
+**文件：**
+- 创建：`src/ai_video/workflow/__init__.py`
+- 创建：`src/ai_video/workflow/state.py`
+- 创建：`src/ai_video/workflow/nodes.py`
+- 创建：`src/ai_video/workflow/graph.py`
+- 测试：`tests/test_workflow_unit.py`
 
-**Interfaces:**
-- Consumes: domain services, mock agents, `Settings.checkpoint_database_url`, `Settings.storage_root`
-- Produces:
+**接口：**
+- 输入：领域服务、模拟 Agent、`Settings.checkpoint_database_url`、`Settings.storage_root`
+- 产出：
   - `build_graph(checkpointer) -> CompiledGraph`
-  - `make_checkpointer()` context/helper that yields `PostgresSaver` after `setup()`
-  - Graph input: `{"project_id": str, "workflow_run_id": str}`
-  - Review resume payload: `{"decision": "approve"|"reject", "comment": str | None}`
+  - `make_checkpointer()` 上下文/辅助函数，在执行 `setup()` 后生成 `PostgresSaver`
+  - 图输入：`{"project_id": str, "workflow_run_id": str}`
+  - 审核恢复载荷：`{"decision": "approve"|"reject", "comment": str | None}`
 
-**Graph edges:**
+**图的边：**
 
 ```text
 START → create_or_load_context → understand_brief → produce_content_bundle
@@ -629,19 +629,19 @@ START → create_or_load_context → understand_brief → produce_content_bundle
   → await_media_completion → mark_ready_for_compose → END
 ```
 
-**Node rules:**
+**节点规则：**
 
-1. `create_or_load_context`: validate project/run exist; set stage; append event.
-2. `understand_brief`: mock brief → Artifact `creative_brief` draft→can stay draft; store id in state `brief_artifact_id`.
-3. `produce_content_bundle`: supersede previous pending content; create new `content_bundle` with status `pending_review`; set project+run to `awaiting_review`; store `content_artifact_id`.
-4. `await_content_review`: **first line** may update nothing expensive; call `decision = interrupt({...})`; on approve mark artifact approved + set run `running`; on reject mark rejected/superseded, `append_event`, return `Command(goto="produce_content_bundle", update={"revision_note": decision.get("comment")})`; on approve return state updates and fall through to submit (or `Command(goto="submit_mock_media_job")`).
-5. `submit_mock_media_job`: `idempotency_key = f"{workflow_run_id}:mock_media:v1"`; `get_or_create_mock_media_job`; write state `media_job_id`. Because interrupt resume restarts a node from the top, **do not** put non-idempotent work before `interrupt()` in the review node.
-6. `await_media_completion`: load job; write a tiny placeholder file under `storage/{project_id}/{job_id}.mp4.txt`; `mark_job_succeeded`; never create a new job.
-7. `mark_ready_for_compose`: set project+run status `ready_for_compose`, stage same name, `finished_at=now`, event `completed`.
+1. `create_or_load_context`：验证项目/运行是否存在；设置阶段；追加事件。
+2. `understand_brief`：生成模拟简报 → 创建 `creative_brief` Artifact，状态为 draft（可保持 draft）；将其 id 存入状态字段 `brief_artifact_id`。
+3. `produce_content_bundle`：将此前待审核内容标记为已取代；创建状态为 `pending_review` 的新 `content_bundle`；将项目和运行状态设为 `awaiting_review`；存储 `content_artifact_id`。
+4. `await_content_review`：**第一行**不得执行高成本更新；调用 `decision = interrupt({...})`；批准时将产物标记为已批准，并将运行状态设为 `running`；驳回时将其标记为已驳回/已取代，调用 `append_event`，返回 `Command(goto="produce_content_bundle", update={"revision_note": decision.get("comment")})`；批准时返回状态更新并继续执行提交节点（或返回 `Command(goto="submit_mock_media_job")`）。
+5. `submit_mock_media_job`：设置 `idempotency_key = f"{workflow_run_id}:mock_media:v1"`；调用 `get_or_create_mock_media_job`；写入状态字段 `media_job_id`。由于中断恢复会使节点从头重新执行，审核节点中**不得**在 `interrupt()` 之前执行非幂等工作。
+6. `await_media_completion`：加载任务；在 `storage/{project_id}/{job_id}.mp4.txt` 下写入一个很小的占位文件；调用 `mark_job_succeeded`；绝不创建新任务。
+7. `mark_ready_for_compose`：将项目和运行状态设为 `ready_for_compose`，阶段设为同名值，设置 `finished_at=now`，并记录事件 `completed`。
 
-Use `langgraph.types.interrupt` and `Command`. Prefer `graph.invoke(..., version="v2")` so interrupts are on `result.interrupts` (fallback: `__interrupt__` if pinned older API).
+使用 `langgraph.types.interrupt` 和 `Command`。优先使用 `graph.invoke(..., version="v2")`，使中断信息位于 `result.interrupts`（如果固定的是旧版 API，则回退使用 `__interrupt__`）。
 
-Checkpointer setup (sync):
+Checkpointer 设置（同步）：
 
 ```python
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -651,9 +651,9 @@ from langgraph.checkpoint.postgres import PostgresSaver
 # graph = builder.compile(checkpointer=checkpointer)
 ```
 
-Use `postgresql://` (not `postgresql+psycopg://`) for checkpoint URL.
+checkpoint URL 使用 `postgresql://`（而不是 `postgresql+psycopg://`）。
 
-- [ ] **Step 1: Write failing workflow tests (MemorySaver OK for unit path logic; one Postgres test optional here)**
+- [ ] **步骤 1：编写工作流的失败测试（单元路径逻辑可使用 MemorySaver；此处可选写一个 Postgres 测试）**
 
 ```python
 # tests/test_workflow_unit.py
@@ -732,11 +732,11 @@ def test_reject_then_approve():
         session.close()
 ```
 
-Note: `build_graph` must accept `session_factory` so nodes open short-lived sessions (commit per node). Do **not** share one long request session across interrupt boundaries without care — prefer `session_factory()` inside each node.
+注意：`build_graph` 必须接受 `session_factory`，以便节点打开短生命周期会话（每个节点提交一次）。**不要**在未谨慎处理的情况下跨中断边界共享一个长生命周期请求会话——优先在每个节点内部使用 `session_factory()`。
 
-- [ ] **Step 2: Run tests — expect FAIL**
+- [ ] **步骤 2：运行测试——预期 FAIL**
 
-- [ ] **Step 3: Implement state/nodes/graph**
+- [ ] **步骤 3：实现 state/nodes/graph**
 
 `state.py`:
 
@@ -753,13 +753,13 @@ class GraphState(TypedDict):
     revision_note: NotRequired[str | None]
 ```
 
-Implement nodes + `build_graph` wiring with conditional `Command` edges as required by LangGraph (nodes returning `Command` need the graph to allow dynamic edges — use `builder.add_node` + `builder.set_entry_point` + add edges for linear parts; for review node use `Command(goto=...)` and add both targets as nodes).
+按照 LangGraph 的要求，实现节点及 `build_graph` 连线，并使用条件 `Command` 边（返回 `Command` 的节点要求图允许动态边——使用 `builder.add_node` + `builder.set_entry_point`，并为线性部分添加边；审核节点使用 `Command(goto=...)`，同时将两个目标都添加为节点）。
 
-- [ ] **Step 4: Run tests — expect PASS**
+- [ ] **步骤 4：运行测试——预期 PASS**
 
-If `version="v2"` is unavailable in installed langgraph, adapt tests to `__interrupt__` API and document the pinned version in `pyproject.toml`.
+如果已安装的 langgraph 不支持 `version="v2"`，则将测试适配为 `__interrupt__` API，并在 `pyproject.toml` 中记录固定版本。
 
-- [ ] **Step 5: Commit**
+- [ ] **步骤 5：提交**
 
 ```bash
 git add src/ai_video/workflow tests/test_workflow_unit.py
@@ -768,44 +768,44 @@ git commit -m "feat: add LangGraph main graph with review interrupt and mock med
 
 ---
 
-### Task 6: FastAPI Routes + App Lifespan (Checkpointer)
+### 任务 6：FastAPI 路由与应用生命周期（Checkpointer）
 
-**Files:**
-- Create: `src/ai_video/api/__init__.py`
-- Create: `src/ai_video/api/deps.py`
-- Create: `src/ai_video/api/routes.py`
-- Create: `src/ai_video/api/main.py`
-- Test: `tests/test_api_integration.py` (start with create/get/progress stubs; full flows in Task 7)
+**文件：**
+- 创建：`src/ai_video/api/__init__.py`
+- 创建：`src/ai_video/api/deps.py`
+- 创建：`src/ai_video/api/routes.py`
+- 创建：`src/ai_video/api/main.py`
+- 测试：`tests/test_api_integration.py`（先实现创建/获取/进度桩，完整流程在任务 7 中完成）
 
-**Interfaces:**
-- Consumes: services, `build_graph`, Postgres checkpointer
-- Produces: FastAPI app with routes under `/api/v1`
+**接口：**
+- 输入：服务、`build_graph`、Postgres checkpointer
+- 产出：路由位于 `/api/v1` 下的 FastAPI 应用
 
-Routes:
+路由：
 
-| Method | Path | Behavior |
+| 方法 | 路径 | 行为 |
 |---|---|---|
-| POST | `/api/v1/projects` | create project |
-| GET | `/api/v1/projects/{project_id}` | get project |
-| GET | `/api/v1/projects/{project_id}/progress` | progress DTO |
-| POST | `/api/v1/projects/{project_id}/runs` | start run + `graph.invoke`; 409 if active |
-| POST | `/api/v1/projects/{project_id}/reviews` | persist review + `Command(resume=...)`; 409 if not awaiting |
-| GET | `/api/v1/projects/{project_id}/artifacts` | list |
-| GET | `/api/v1/artifacts/{artifact_id}` | get |
-| GET | `/api/v1/generation-jobs/{job_id}` | get |
-| GET | `/api/v1/projects/{project_id}/events` | list events |
+| POST | `/api/v1/projects` | 创建项目 |
+| GET | `/api/v1/projects/{project_id}` | 获取项目 |
+| GET | `/api/v1/projects/{project_id}/progress` | 进度 DTO |
+| POST | `/api/v1/projects/{project_id}/runs` | 启动运行 + `graph.invoke`；已有活动运行时返回 409 |
+| POST | `/api/v1/projects/{project_id}/reviews` | 持久化审核 + `Command(resume=...)`；不处于等待状态时返回 409 |
+| GET | `/api/v1/projects/{project_id}/artifacts` | 列表 |
+| GET | `/api/v1/artifacts/{artifact_id}` | 获取 |
+| GET | `/api/v1/generation-jobs/{job_id}` | 获取 |
+| GET | `/api/v1/projects/{project_id}/events` | 列出事件 |
 
-Lifespan:
+生命周期：
 
-1. `init_db()`
-2. open `PostgresSaver.from_conn_string(...)`, `setup()`, compile graph, stash on `app.state`
-3. close checkpointer/pool on shutdown
+1. 执行 `init_db()`
+2. 打开 `PostgresSaver.from_conn_string(...)`，执行 `setup()`，编译图，并存入 `app.state`
+3. 关闭时释放 checkpointer/连接池
 
-`POST /runs` after `start_run` commit must call graph with config thread_id; when interrupted, leave statuses as services/nodes set (`awaiting_review`).
+`POST /runs` 在提交 `start_run` 后，必须使用配置中的 thread_id 调用图；发生中断时，保留服务/节点设置的状态（`awaiting_review`）。
 
-`POST /reviews`: validate awaiting; `create_review`; invoke `Command(resume={"decision", "comment"})`.
+`POST /reviews`：验证是否处于等待状态；调用 `create_review`；调用 `Command(resume={"decision", "comment"})`。
 
-- [ ] **Step 1: Write failing API smoke test**
+- [ ] **步骤 1：编写 API 冒烟失败测试**
 
 ```python
 # tests/test_api_integration.py
@@ -825,15 +825,15 @@ def test_create_project():
         assert g.status_code == 200
 ```
 
-- [ ] **Step 2: Run — expect FAIL**
+- [ ] **步骤 2：运行——预期 FAIL**
 
-- [ ] **Step 3: Implement API**
+- [ ] **步骤 3：实现 API**
 
-`create_app()` factory for tests. Use sync route handlers (`def` not `async def`) to match sync graph/SQLAlchemy.
+为测试提供 `create_app()` 工厂。使用同步路由处理器（`def` 而不是 `async def`），以匹配同步的图/SQLAlchemy。
 
-- [ ] **Step 4: Run smoke test — PASS**
+- [ ] **步骤 4：运行冒烟测试——PASS**
 
-- [ ] **Step 5: Commit**
+- [ ] **步骤 5：提交**
 
 ```bash
 git add src/ai_video/api tests/test_api_integration.py
@@ -842,18 +842,18 @@ git commit -m "feat: expose FastAPI project run and review endpoints"
 
 ---
 
-### Task 7: Integration Tests — Happy, Reject, Restart, Idempotent Submit, 409 Runs
+### 任务 7：集成测试——正常路径、驳回、重启、幂等提交与运行冲突 409
 
-**Files:**
-- Modify: `tests/test_api_integration.py`
-- Create: `tests/conftest.py` (shared client fixture if useful)
-- Modify: `README.md` with full run instructions
+**文件：**
+- 修改：`tests/test_api_integration.py`
+- 创建：`tests/conftest.py`（如有需要，提供共享 client fixture）
+- 修改：`README.md`，补充完整运行说明
 
-**Interfaces:**
-- Consumes: full app + Postgres
-- Produces: green CI-local suite covering design DoD
+**接口：**
+- 输入：完整应用 + Postgres
+- 产出：覆盖设计 DoD 且在本地 CI 环境通过的测试套件
 
-- [ ] **Step 1: Write failing/extended integration tests**
+- [ ] **步骤 1：编写失败/扩展集成测试**
 
 ```python
 def test_happy_path_review_and_complete():
@@ -890,16 +890,16 @@ def test_restart_resume_with_new_app_instance():
     ...
 ```
 
-For idempotent submit: add a workflow-level test that calls `submit_mock_media_job` node logic twice via service `get_or_create_mock_media_job` (already in Task 3) **and** an integration assertion that only one `generation-jobs` row exists after approve.
+对于幂等提交：增加一个工作流级测试，通过服务 `get_or_create_mock_media_job`（已在任务 3 中实现）两次调用 `submit_mock_media_job` 节点逻辑；**同时**增加集成断言，确保批准后仅存在一条 `generation-jobs` 记录。
 
-- [ ] **Step 2: Run suite — fix until green**
+- [ ] **步骤 2：运行测试套件——修复直至全部通过**
 
-Run: `pytest tests/ -v`  
-Expected: all PASS
+运行：`pytest tests/ -v`  
+预期：全部 PASS
 
-- [ ] **Step 3: Update README**
+- [ ] **步骤 3：更新 README**
 
-Document:
+记录以下命令：
 
 ```bash
 docker compose -f infra/docker/docker-compose.yml up -d
@@ -909,7 +909,7 @@ uv run uvicorn ai_video.api.main:app --app-dir src --reload
 uv run pytest
 ```
 
-- [ ] **Step 4: Commit**
+- [ ] **步骤 4：提交**
 
 ```bash
 git add tests README.md
@@ -918,22 +918,22 @@ git commit -m "test: cover happy path, reject loop, restart resume, and run conf
 
 ---
 
-### Task 8: Spec Self-Check Sweep + Final DoD Commit
+### 任务 8：规范全面自检与最终 DoD 提交
 
-**Files:**
-- Modify: `docs/superpowers/specs/2026-12-08-ai-video-skeleton-slice-design.md` (status → implemented/plan-executed only if code done; during planning mark “plan ready”)
-- Verify no Shot/Redis/frontend slipped in
+**文件：**
+- 修改：`docs/superpowers/specs/2026-12-08-ai-video-skeleton-slice-design.md`（仅在代码完成后将状态改为已实现/计划已执行；规划阶段标记为“计划已就绪”）
+- 验证未意外引入 Shot/Redis/前端
 
-- [ ] **Step 1: Run full pytest + manual API curl smoke**
+- [ ] **步骤 1：运行完整 pytest 与手动 API curl 冒烟测试**
 
 ```bash
 pytest tests/ -v
 # optional curl: create → runs → reviews → progress
 ```
 
-- [ ] **Step 2: Confirm DoD checklist from spec all met**
+- [ ] **步骤 2：确认规范中的 DoD 检查清单全部满足**
 
-- [ ] **Step 3: Commit any doc tweaks**
+- [ ] **步骤 3：提交所有文档调整**
 
 ```bash
 git add docs/superpowers/specs/2026-12-08-ai-video-skeleton-slice-design.md docs/superpowers/plans/2026-12-08-ai-video-skeleton-slice.md
@@ -942,37 +942,37 @@ git commit -m "docs: mark skeleton slice plan ready for execution"
 
 ---
 
-## Plan Self-Review
+## 计划自检
 
-**1. Spec coverage**
+**1. 规范覆盖情况**
 
-| Spec item | Task |
+| 规范项 | 任务 |
 |---|---|
-| Compose Postgres only | Task 1 |
-| Local storage dir | Tasks 1, 5 |
-| Domain tables subset | Task 2 |
-| Active run 409 | Tasks 3, 6, 7 |
-| Mock brief/content | Task 4 |
-| 6-node graph + interrupt | Task 5 |
-| submit/await split + idempotency | Tasks 3, 5, 7 |
-| API list | Task 6 |
-| Happy/reject/restart/idempotent tests | Task 7 |
-| README | Tasks 1, 7 |
-| No frontend/Redis/providers | Global Constraints |
+| 仅使用 Compose Postgres | 任务 1 |
+| 本地存储目录 | 任务 1、5 |
+| 领域表子集 | 任务 2 |
+| 活动运行冲突 409 | 任务 3、6、7 |
+| 模拟简报/内容 | 任务 4 |
+| 六节点图 + 中断 | 任务 5 |
+| 提交/等待拆分 + 幂等性 | 任务 3、5、7 |
+| API 列表 | 任务 6 |
+| 正常/驳回/重启/幂等测试 | 任务 7 |
+| README | 任务 1、7 |
+| 不包含前端/Redis/服务提供商 | 全局约束 |
 
-**2. Placeholder scan:** Fixed ambiguous run-conflict and interrupt API notes; implementers must pin observed LangGraph invoke interrupt shape (`version="v2"` vs `__interrupt__`) in Task 5 without expanding scope.
+**2. 占位符扫描：** 已修正含糊的运行冲突与中断 API 说明；实施者必须在任务 5 中根据实际观察固定 LangGraph invoke 的中断形式（`version="v2"` 或 `__interrupt__`），不得扩大范围。
 
-**3. Type consistency:** `thread_id == str(workflow_run.id)`; statuses use the same enum string values across services, API JSON, and tests (`awaiting_review`, `ready_for_compose`); review resume payload always `{decision, comment}`.
+**3. 类型一致性：** `thread_id == str(workflow_run.id)`；服务、API JSON 与测试中的状态统一使用相同枚举字符串值（`awaiting_review`、`ready_for_compose`）；审核恢复载荷始终为 `{decision, comment}`。
 
 ---
 
-## Execution Handoff
+## 执行交接
 
-Plan complete and saved to `docs/superpowers/plans/2026-12-08-ai-video-skeleton-slice.md`.
+计划已完成，并保存至 `docs/superpowers/plans/2026-12-08-ai-video-skeleton-slice.md`。
 
-**Two execution options:**
+**两种执行方式：**
 
-1. **Subagent-Driven (recommended)** — dispatch a fresh subagent per task, review between tasks  
-2. **Inline Execution** — execute tasks in this session with executing-plans and checkpoints  
+1. **子智能体驱动（推荐）**——每个任务派发一个新的子智能体，并在任务之间进行审核  
+2. **内联执行**——在本会话中使用 executing-plans 和 checkpoints 执行任务  
 
-Which approach?
+选择哪种方式？
