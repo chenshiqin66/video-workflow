@@ -12,7 +12,10 @@ from ai_video.domain.enums import (
     WorkflowRunStatus,
 )
 from ai_video.domain.services import (
+    ROLE_ORDER,
+    ROLE_TO_ARTIFACT_TYPE,
     ActiveRunExistsError,
+    approve_content_artifacts,
     append_event,
     build_progress,
     create_artifact,
@@ -20,13 +23,17 @@ from ai_video.domain.services import (
     create_review,
     get_active_run,
     get_artifact,
+    get_artifact_by_task_id,
     get_or_create_mock_media_job,
     get_project,
     list_artifacts,
+    mark_content_chain_pending_review,
     mark_job_succeeded,
     set_run_stage,
     start_run,
+    supersede_artifacts_from_role,
     supersede_pending_content,
+    task_id_for,
 )
 
 
@@ -131,6 +138,126 @@ def test_artifact_review_and_supersede_services(session):
     assert supersede_pending_content(session, project.id) == 1
     assert artifact.status == ArtifactStatus.SUPERSEDED
     assert second.status == ArtifactStatus.DRAFT
+
+
+def test_supersede_artifacts_from_role_marks_role_and_downstream_only(session):
+    project = create_project(session, title="t", source_prompt="p")
+    other_project = create_project(session, title="other", source_prompt="p")
+    session.flush()
+    artifacts = {}
+    for role in ROLE_ORDER:
+        artifacts[role] = create_artifact(
+            session,
+            project_id=project.id,
+            artifact_type=ROLE_TO_ARTIFACT_TYPE[role],
+            title=role,
+            content_json={"role": role},
+            schema_version="1",
+        )
+    already_superseded = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.SCRIPT,
+        title="旧剧本",
+        status=ArtifactStatus.SUPERSEDED,
+        content_json={},
+        schema_version="1",
+    )
+    other_script = create_artifact(
+        session,
+        project_id=other_project.id,
+        artifact_type=ArtifactType.SCRIPT,
+        title="其他项目剧本",
+        content_json={},
+        schema_version="1",
+    )
+
+    supersede_artifacts_from_role(session, project.id, "story")
+
+    assert artifacts["brief"].status == ArtifactStatus.DRAFT
+    assert artifacts["research"].status == ArtifactStatus.DRAFT
+    for role in ROLE_ORDER[2:]:
+        assert artifacts[role].status == ArtifactStatus.SUPERSEDED
+    assert already_superseded.status == ArtifactStatus.SUPERSEDED
+    assert other_script.status == ArtifactStatus.DRAFT
+
+
+def test_supersede_artifacts_from_role_rejects_unknown_role(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+
+    with pytest.raises(ValueError, match="未知内容角色"):
+        supersede_artifacts_from_role(session, project.id, "unsupported")
+
+
+def test_content_chain_review_status_updates_are_project_scoped(session):
+    project = create_project(session, title="t", source_prompt="p")
+    other_project = create_project(session, title="other", source_prompt="p")
+    session.flush()
+    draft = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.SCRIPT,
+        title="剧本",
+        content_json={},
+        schema_version="1",
+    )
+    approved = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.STORYBOARD,
+        title="分镜",
+        status=ArtifactStatus.APPROVED,
+        content_json={},
+        schema_version="1",
+    )
+    foreign = create_artifact(
+        session,
+        project_id=other_project.id,
+        artifact_type=ArtifactType.DIALOGUE,
+        title="其他项目对白",
+        content_json={},
+        schema_version="1",
+    )
+
+    mark_content_chain_pending_review(
+        session, project.id, [draft.id, approved.id, foreign.id]
+    )
+
+    assert draft.status == ArtifactStatus.PENDING_REVIEW
+    assert approved.status == ArtifactStatus.PENDING_REVIEW
+    assert foreign.status == ArtifactStatus.DRAFT
+
+    approve_content_artifacts(
+        session, project.id, [draft.id, approved.id, foreign.id]
+    )
+
+    assert draft.status == ArtifactStatus.APPROVED
+    assert approved.status == ArtifactStatus.APPROVED
+    assert foreign.status == ArtifactStatus.DRAFT
+
+
+def test_task_id_and_artifact_lookup_by_task_id(session):
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    run_id = uuid.uuid4()
+    task_id = task_id_for("dialogue", run_id, 3)
+    artifact = create_artifact(
+        session,
+        project_id=project.id,
+        artifact_type=ArtifactType.DIALOGUE,
+        title="对白",
+        content_json={},
+        schema_version="1",
+        created_by_task_id=task_id,
+    )
+
+    assert task_id == f"{run_id}:dialogue:gen3"
+    assert get_artifact_by_task_id(session, project.id, task_id) == artifact
+    assert (
+        get_artifact_by_task_id(session, uuid.uuid4(), task_id)
+        is None
+    )
 
 
 def test_stage_event_and_progress(session):

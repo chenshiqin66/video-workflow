@@ -36,6 +36,23 @@ ACTIVE_RUN_STATUSES = (
     WorkflowRunStatus.AWAITING_REVIEW,
 )
 
+ROLE_TO_ARTIFACT_TYPE: dict[str, ArtifactType] = {
+    "brief": ArtifactType.CREATIVE_BRIEF,
+    "research": ArtifactType.RESEARCH,
+    "story": ArtifactType.STORY_OUTLINE,
+    "script": ArtifactType.SCRIPT,
+    "dialogue": ArtifactType.DIALOGUE,
+    "storyboard": ArtifactType.STORYBOARD,
+}
+ROLE_ORDER = [
+    "brief",
+    "research",
+    "story",
+    "script",
+    "dialogue",
+    "storyboard",
+]
+
 
 class ActiveRunExistsError(RuntimeError):
     """项目已有尚未结束的工作流运行。"""
@@ -227,6 +244,101 @@ def get_artifact(
     session: Session, artifact_id: uuid.UUID
 ) -> Artifact | None:
     return session.get(Artifact, artifact_id)
+
+
+def get_artifact_by_task_id(
+    session: Session,
+    project_id: uuid.UUID,
+    task_id: str,
+) -> Artifact | None:
+    session.flush()
+    return session.scalar(
+        select(Artifact)
+        .where(
+            Artifact.project_id == project_id,
+            Artifact.created_by_task_id == task_id,
+        )
+        .order_by(Artifact.created_at, Artifact.id)
+        .limit(1)
+    )
+
+
+def supersede_artifacts_from_role(
+    session: Session,
+    project_id: uuid.UUID,
+    redo_from: str,
+) -> None:
+    try:
+        start_index = ROLE_ORDER.index(redo_from)
+    except ValueError as error:
+        raise ValueError(f"未知内容角色：{redo_from}") from error
+
+    session.flush()
+    affected_types = [
+        ROLE_TO_ARTIFACT_TYPE[role] for role in ROLE_ORDER[start_index:]
+    ]
+    artifacts = session.scalars(
+        select(Artifact).where(
+            Artifact.project_id == project_id,
+            Artifact.artifact_type.in_(affected_types),
+            Artifact.status != ArtifactStatus.SUPERSEDED,
+        )
+    )
+    for artifact in artifacts:
+        artifact.status = ArtifactStatus.SUPERSEDED
+
+
+def _set_content_artifact_status(
+    session: Session,
+    project_id: uuid.UUID,
+    artifact_ids: list[uuid.UUID],
+    status: ArtifactStatus,
+) -> None:
+    if not artifact_ids:
+        return
+    session.flush()
+    artifacts = session.scalars(
+        select(Artifact).where(
+            Artifact.project_id == project_id,
+            Artifact.id.in_(artifact_ids),
+        )
+    )
+    for artifact in artifacts:
+        artifact.status = status
+
+
+def mark_content_chain_pending_review(
+    session: Session,
+    project_id: uuid.UUID,
+    artifact_ids: list[uuid.UUID],
+) -> None:
+    _set_content_artifact_status(
+        session,
+        project_id,
+        artifact_ids,
+        ArtifactStatus.PENDING_REVIEW,
+    )
+
+
+def approve_content_artifacts(
+    session: Session,
+    project_id: uuid.UUID,
+    artifact_ids: list[uuid.UUID],
+) -> None:
+    _set_content_artifact_status(
+        session,
+        project_id,
+        artifact_ids,
+        ArtifactStatus.APPROVED,
+    )
+
+
+def task_id_for(
+    role: str,
+    workflow_run_id: uuid.UUID,
+    generation: int,
+) -> str:
+    return f"{workflow_run_id}:{role}:gen{generation}"
 
 
 def supersede_pending_content(
