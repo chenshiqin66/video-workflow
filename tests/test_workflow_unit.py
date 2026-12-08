@@ -6,13 +6,17 @@ from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END
 from langgraph.types import Command
 from sqlalchemy import select
 
+from ai_video.audio.concurrency import reset_audio_concurrency_gate
+from ai_video.audio.providers.mock import MockAudioProvider
 from ai_video.db import SessionLocal, init_db
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    AudioStatus,
     GenerationJobStatus,
     MediaType,
     ProjectStatus,
@@ -31,6 +35,7 @@ from ai_video.domain.models import (
     WorkflowRun,
 )
 from ai_video.domain.services import (
+    build_progress,
     create_project,
     create_shot,
     get_project,
@@ -41,7 +46,7 @@ from ai_video.domain.services import (
 from ai_video.media.concurrency import MediaConcurrencyGate, reset_media_concurrency_gate
 from ai_video.media.providers.mock import MockMediaProvider
 import ai_video.workflow.nodes as workflow_nodes
-from ai_video.workflow.graph import build_graph
+from ai_video.workflow.graph import build_graph, route_materialized_shots, route_shot_retry
 from ai_video.workflow.nodes import WorkflowNodes
 
 
@@ -82,8 +87,10 @@ def storage_root():
 @pytest.fixture(autouse=True)
 def _reset_media_gate():
     reset_media_concurrency_gate()
+    reset_audio_concurrency_gate()
     yield
     reset_media_concurrency_gate()
+    reset_audio_concurrency_gate()
 
 
 def _patch_storyboard(monkeypatch, shots: list[dict]) -> None:
@@ -188,6 +195,8 @@ def _load_shots(project_id) -> list[dict]:
                 "number": shot.shot_number,
                 "status": shot.status,
                 "video_asset_id": shot.approved_video_asset_id,
+                "audio_status": shot.audio_status,
+                "audio_asset_id": shot.audio_asset_id,
             }
             for shot in shots
         ]
@@ -223,6 +232,9 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
     assert "materialize_all_shots" in graph.builder.nodes
     assert "join_shots" in graph.builder.nodes
     assert "shot_branch" in graph.builder.nodes
+    assert "audio_branch" in graph.builder.nodes
+    assert "join_audio" in graph.builder.nodes
+    assert "audio-reviews" not in graph.builder.nodes
     config = {"configurable": {"thread_id": thread_id}}
 
     reviewed, by_shot = _invoke_to_shot_reviews(
@@ -231,6 +243,19 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
     shots = _load_shots(project_id)
     assert [item["number"] for item in shots] == [1, 2]
     assert set(by_shot) == {str(item["id"]) for item in shots}
+    assert [item["audio_status"] for item in shots] == [
+        AudioStatus.READY,
+        AudioStatus.READY,
+    ]
+    assert all(item["audio_asset_id"] is not None for item in shots)
+
+    snapshot = graph.get_state(config)
+    audio_results = snapshot.values.get("audio_results") or []
+    assert len(audio_results) == 2
+    assert {item["status"] for item in audio_results} == {"ready"}
+    assert "shot_id" not in snapshot.values or snapshot.values.get("shot_id") in {
+        str(item["id"]) for item in shots
+    }
 
     with SessionLocal() as session:
         assert (
@@ -241,6 +266,7 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
         assert run.status == WorkflowRunStatus.AWAITING_SHOT_REVIEW
         assert run.current_stage == "await_shot_review"
         assert run.finished_at is None
+        assert build_progress(session, project_id).audio_status == "ready"
         content_events = list(
             session.scalars(
                 select(WorkflowEvent).where(
@@ -250,6 +276,15 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
             )
         )
         assert len(content_events) == 1
+        audio_ready_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "audio_ready",
+                )
+            )
+        )
+        assert len(audio_ready_events) == 1
 
     first_id = str(shots[0]["id"])
     second_id = str(shots[1]["id"])
@@ -344,31 +379,272 @@ def test_happy_path_shots_approved(monkeypatch, storage_root):
         f"{run_id}:shot1:video_prompt:gen0",
         f"{run_id}:shot2:video_prompt:gen0",
     }
-    assert {job.idempotency_key for job in jobs} == {
+    visual_keys = {
+        job.idempotency_key for job in jobs if job.job_type in {"image", "video"}
+    }
+    speech_keys = {
+        job.idempotency_key for job in jobs if job.job_type == "speech"
+    }
+    assert visual_keys == {
         f"{run_id}:shot1:image:gen0",
         f"{run_id}:shot1:video:gen0",
         f"{run_id}:shot2:image:gen0",
         f"{run_id}:shot2:video:gen0",
     }
+    assert speech_keys == {
+        f"{run_id}:shot1:speech:gen0",
+        f"{run_id}:shot2:speech:gen0",
+    }
     assert all(job.status == GenerationJobStatus.SUCCEEDED for job in jobs)
     assert len(stored_shots) == 2
     assert all(item.status == ShotStatus.APPROVED for item in stored_shots)
+    assert all(item.audio_status == AudioStatus.READY for item in stored_shots)
     assert len(slots) == 2
     assert all(item.slot_type == "first_frame" for item in slots)
     assert all(item.status == ReferenceSlotStatus.READY for item in slots)
     image_assets = [item for item in assets if item.media_type == MediaType.IMAGE]
     video_assets = [item for item in assets if item.media_type == MediaType.VIDEO]
+    audio_assets = [item for item in assets if item.media_type == MediaType.AUDIO]
     assert len(image_assets) == 2
     assert len(video_assets) == 2
+    assert len(audio_assets) == 2
     assert {item.selected_asset_id for item in slots} == {
         item.id for item in image_assets
     }
     assert {item.approved_video_asset_id for item in stored_shots} == {
         item.id for item in video_assets
     }
+    assert {item.audio_asset_id for item in stored_shots} == {
+        item.id for item in audio_assets
+    }
     assert all(Path(item.storage_uri).is_file() for item in assets)
     assert len(shot_events) == 2
     assert len(joined) == 1
+    assert reviewed.interrupts
+
+
+def test_route_materialized_shots_fans_out_visual_and_audio():
+    """物化后每镜必须同时 Send shot_branch 与 audio_branch，否则声音 Send 会被丢掉。"""
+    state = {
+        "project_id": str(uuid.uuid4()),
+        "workflow_run_id": str(uuid.uuid4()),
+        "storyboard_artifact_id": "storyboard-1",
+        "dialogue_artifact_id": "dialogue-1",
+        "shot_ids": ["shot-a", "shot-b"],
+    }
+    routed = route_materialized_shots(state)
+    assert isinstance(routed, list)
+    nodes = [item.node for item in routed]
+    assert nodes.count("shot_branch") == 2
+    assert nodes.count("audio_branch") == 2
+    by_shot: dict[str, set[str]] = {}
+    for item in routed:
+        by_shot.setdefault(item.arg["shot_id"], set()).add(item.node)
+        if item.node == "audio_branch":
+            assert item.arg["dialogue_artifact_id"] == "dialogue-1"
+            assert "audio_generation" in item.arg
+    assert by_shot == {
+        "shot-a": {"shot_branch", "audio_branch"},
+        "shot-b": {"shot_branch", "audio_branch"},
+    }
+    assert route_materialized_shots({**state, "shot_ids": []}) == END
+
+
+def test_prepare_shot_retry_still_sends_only_shot_branch():
+    routed = route_shot_retry(
+        {
+            "project_id": str(uuid.uuid4()),
+            "workflow_run_id": str(uuid.uuid4()),
+            "storyboard_artifact_id": "storyboard-1",
+            "retry_shot_id": "shot-1",
+            "retry_shot_number": 1,
+            "retry_media_generation": 2,
+        }
+    )
+    assert [item.node for item in routed] == ["shot_branch"]
+
+
+def test_empty_dialogue_skips_audio_and_summarizes_ready(monkeypatch, storage_root):
+    shots_spec = [
+        {
+            "shot_number": 1,
+            "duration_seconds": 4.0,
+            "visual_description": "第一镜猫",
+            "dialogue_ref": "dialogue-1",
+        },
+        {
+            "shot_number": 2,
+            "duration_seconds": 6.0,
+            "visual_description": "第二镜路",
+            "dialogue_ref": "",
+        },
+    ]
+    _patch_storyboard(monkeypatch, shots_spec)
+    project_id, run_id, thread_id = _create_run()
+    graph = _graph(storage_root)
+    config = {"configurable": {"thread_id": thread_id}}
+    reviewed, by_shot = _invoke_to_shot_reviews(
+        graph, config, project_id, run_id
+    )
+    shots = _load_shots(project_id)
+    assert [item["audio_status"] for item in shots] == [
+        AudioStatus.READY,
+        AudioStatus.SKIPPED,
+    ]
+    assert shots[0]["audio_asset_id"] is not None
+    assert shots[1]["audio_asset_id"] is None
+    assert {item["status"] for item in shots} == {ShotStatus.AWAITING_REVIEW}
+
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.AWAITING_SHOT_REVIEW
+        assert build_progress(session, project_id).audio_status == "ready"
+        speech_jobs = list(
+            session.scalars(
+                select(GenerationJob).where(
+                    GenerationJob.workflow_run_id == run_id,
+                    GenerationJob.job_type == "speech",
+                )
+            )
+        )
+        assert {job.idempotency_key for job in speech_jobs} == {
+            f"{run_id}:shot1:speech:gen0",
+        }
+        skipped_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "audio_skipped",
+                )
+            )
+        )
+        assert len(skipped_events) == 1
+        ready_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "audio_ready",
+                )
+            )
+        )
+        assert len(ready_events) == 1
+
+    pending = by_shot
+    for shot in shots:
+        step = graph.invoke(
+            _resume_shot(pending, shot["id"], "approve"),
+            config=config,
+            version="v2",
+        )
+        pending = _shot_interrupts(step)
+    assert not pending
+    with SessionLocal() as session:
+        assert (
+            session.get(WorkflowRun, run_id).status
+            == WorkflowRunStatus.SHOTS_APPROVED
+        )
+    assert reviewed.interrupts
+
+
+def test_speech_poll_failed_does_not_block_visual_shots_approved(
+    monkeypatch, storage_root
+):
+    _patch_storyboard(monkeypatch, TWO_SHOTS)
+
+    class FailSecondSpeech(MockAudioProvider):
+        def __init__(self):
+            self.fail_ids: set[str] = set()
+
+        def submit_speech(self, *, text: str, output_path):
+            task_id = super().submit_speech(text=text, output_path=output_path)
+            if "我已经准备好继续向前" in text:
+                self.fail_ids.add(task_id)
+            return task_id
+
+        def poll(self, *, provider_task_id: str):
+            if provider_task_id in self.fail_ids:
+                return "failed"
+            return "succeeded"
+
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: FailSecondSpeech(),
+    )
+    project_id, run_id, thread_id = _create_run()
+    graph = _graph(storage_root)
+    config = {"configurable": {"thread_id": thread_id}}
+    reviewed, by_shot = _invoke_to_shot_reviews(
+        graph, config, project_id, run_id
+    )
+    shots = _load_shots(project_id)
+    assert [item["audio_status"] for item in shots] == [
+        AudioStatus.READY,
+        AudioStatus.FAILED,
+    ]
+    assert {item["status"] for item in shots} == {ShotStatus.AWAITING_REVIEW}
+    assert set(by_shot) == {str(item["id"]) for item in shots}
+
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.AWAITING_SHOT_REVIEW
+        assert run.status != WorkflowRunStatus.PARTIAL_FAILED
+        assert build_progress(session, project_id).audio_status == "partial_failed"
+        failed_job = session.scalar(
+            select(GenerationJob).where(
+                GenerationJob.idempotency_key == f"{run_id}:shot2:speech:gen0"
+            )
+        )
+        assert failed_job.status == GenerationJobStatus.FAILED
+        partial_events = list(
+            session.scalars(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "audio_partial_failed",
+                )
+            )
+        )
+        assert len(partial_events) == 1
+        assert (
+            session.scalar(
+                select(WorkflowEvent).where(
+                    WorkflowEvent.workflow_run_id == run_id,
+                    WorkflowEvent.event_type == "audio_ready",
+                )
+            )
+            is None
+        )
+
+    pending = by_shot
+    for shot in shots:
+        assert shot["status"] in {
+            ShotStatus.AWAITING_REVIEW,
+            ShotStatus.APPROVED,
+        }
+        step = graph.invoke(
+            _resume_shot(pending, shot["id"], "approve"),
+            config=config,
+            version="v2",
+        )
+        pending = _shot_interrupts(step)
+    assert not pending
+    done = _load_shots(project_id)
+    assert [item["status"] for item in done] == [
+        ShotStatus.APPROVED,
+        ShotStatus.APPROVED,
+    ]
+    assert [item["audio_status"] for item in done] == [
+        AudioStatus.READY,
+        AudioStatus.FAILED,
+    ]
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.SHOTS_APPROVED
+        assert run.current_stage == "shots_approved"
+        assert run.status != WorkflowRunStatus.PARTIAL_FAILED
+        assert (
+            get_project(session, project_id).status
+            == ProjectStatus.SHOTS_APPROVED
+        )
     assert reviewed.interrupts
 
 

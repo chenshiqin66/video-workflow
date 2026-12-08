@@ -1,39 +1,36 @@
-# Task 3 实施报告：Agent Runtime 与 Provider 切换
+# Task 3 报告：对白解析、speech 幂等键、物化重置、progress 汇总
 
 ## 状态
 
-已完成。
+DONE
 
-## 实现内容
+领域层接入按镜对白解析、独立 `speech_job_idempotency_key`、终态镜头物化时声音重置，以及 `build_progress.audio_status = summarize_audio_status(shots)`。未实现 Provider、graph audio_branch、API audio-retry。未把 `media_job_idempotency_key` 的 kind 扩成 `audio`。
 
-- 新增 `ContentLLMProvider` Protocol，以及确定性的 mock Provider。
-- 新增 OpenAI Chat Completions 兼容 Provider，支持 API Key 校验、JSON Object 请求、HTTP 错误传播，以及无效 JSON 的一次重试。
-- 新增 Provider 工厂，按 `content_llm_mode` 在 mock 与 real 实现间切换。
-- 新增 Provider 无关的 `run_content_step`：构造角色提示词及上游 JSON 上下文，并使用对应 Pydantic Schema 校验输出。
-- 将 `httpx` 从开发依赖提升为运行时依赖，避免生产安装后导入 real Provider 失败。
+## 提交
 
-## TDD 记录
+`feat: 按镜对白解析、speech 幂等键与物化重置声音`
 
-1. 先新增 `tests/test_content_runtime.py`，覆盖 mock story、缺失 Key、MockTransport 成功响应、无效 JSON 重试和 runtime 结构校验。
-2. RED：测试收集按预期因 `ai_video.agents.providers` 尚不存在而失败。
-3. GREEN：完成 Provider 与 runtime 后，目标相关测试 27/27 通过。
+未推送。未纳入：`.superpowers/sdd/task-1-report.md`、`task-2-report.md`、`tests/.tmp-pytest/`。
 
-## 验证
+## TDD
 
-- `.\.venv\Scripts\python.exe -m pytest -q`：48 passed。
-- `git diff --check`：通过。
-- IDE lint：无错误。
+| 阶段 | 结果 |
+|------|------|
+| RED | 先写 `tests/test_audio_dialogue.py` 与 `test_shot_domain_services.py` 新增用例。collect 失败：`ImportError: cannot import name 'mark_shot_audio'`（功能缺失）。 |
+| GREEN | 实现后 `pytest tests/test_audio_dialogue.py tests/test_shot_domain_services.py -v` → **23 passed**（含原有 `media_job_idempotency_key(..., "audio")` 仍 ValueError）。 |
 
-## 自审与关注点
+## 实现对照
 
-- OpenAI Provider 的“一次重试”针对 JSON 解码及对象格式失败；角色业务 Schema 的最终校验由 runtime 统一负责。
-- 当前上游 artifact 作为紧凑 JSON 传给模型；后续若 artifact 体积增长，应增加长度预算、字段裁剪或摘要策略。
-- `list_events` 及相关领域查询已经按 `(created_at, id)` 排序，本任务未重复修改。
-- 保留工作区中既有的 `task-1-report.md` 未提交修改。
+- `speech_job_idempotency_key(run, shot_n, gen)` → `{run}:shot{n}:speech:gen{gen}`
+- `resolve_shot_dialogue_text`：只吃 JSON；`dialogue_ref` 匹配 `segments[].dialogue_ref` 或 `id`，否则按 `shot_number`；`text`/`content` 去空白，空 → `None`
+- `summarize_audio_status`：无镜 pending；任一 failed → `partial_failed`；任一 generating → `generating`；任一 pending → `pending`；全部 ready/skipped → `ready`
+- `mark_shot_audio`：写 `audio_status`，可选 `audio_asset_id`
+- `_refresh_prior_round_shot`：终态镜回到 pending 时 `audio_status=PENDING`、`audio_asset_id=None`
+- `build_progress` 使用汇总值，不再恒为默认 `"pending"`
 
-## Important findings 修复
+## Concerns
 
-- `run_content_step` 在 Provider 输出未通过 Pydantic Schema 校验时，会再次调用同一 Provider；总计最多尝试 2 次，两次均失败才抛出结构校验错误。
-- 新增“首次 Schema 校验失败、第二次成功”的回归测试，并断言 Provider 恰好调用 2 次。
-- `.\.venv\Scripts\python.exe -m pytest -q tests/test_content_runtime.py`：6 passed。
-- `git diff --check`：通过。
+1. 对白 Artifact 的 `get_artifact` / `SUPERSEDED` 过滤留给节点侧；本任务解析函数不读库。
+2. `speech_job_idempotency_key` 未校验 `shot_number < 1`（media key 会校验）；后续 graph 提交前应与 media 对齐。
+3. `mark_shot_audio(..., audio_asset_id=None)` 不会清空已有 asset，与 `mark_shot_status` 同模式；清空只发生在物化重置。
+4. 节点尚未调用 `resolve_shot_dialogue_text`，空文本标 skipped 要等 audio 分支。

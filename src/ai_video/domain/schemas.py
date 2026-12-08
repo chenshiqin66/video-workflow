@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    AudioStatus,
     GenerationJobStatus,
     MediaType,
     ProjectStatus,
@@ -103,6 +104,8 @@ class ShotRead(OrmSchema):
     dialogue_ref: str | None
     status: ShotStatus
     approved_video_asset_id: uuid.UUID | None
+    audio_status: AudioStatus = AudioStatus.PENDING
+    audio_asset_id: uuid.UUID | None = None
     sort_order: int
     created_at: datetime
     updated_at: datetime
@@ -117,6 +120,7 @@ class ProgressRead(BaseModel):
     generation_jobs: list[GenerationJobRead] = Field(default_factory=list)
     events: list[WorkflowEventRead] = Field(default_factory=list)
     shots: list[ShotRead] = Field(default_factory=list)
+    audio_status: str = "pending"
 
 
 class ReviewCreate(BaseModel):

@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from ai_video.api.main import create_app
+from ai_video.api.routes import _pending_interrupts
 from ai_video.db import SessionLocal
 from ai_video.domain.enums import ProjectStatus, ShotStatus, WorkflowRunStatus
 from ai_video.domain.models import GenerationJob, Project, ReviewDecision, Shot, WorkflowRun
@@ -18,6 +19,7 @@ from ai_video.domain.services import (
     media_job_idempotency_key,
     set_run_stage,
 )
+from ai_video.audio.providers.mock import MockAudioProvider
 from ai_video.media.providers.mock import MockMediaProvider
 
 
@@ -154,6 +156,26 @@ def _assert_media_bundle(client: TestClient, progress: dict) -> None:
     } == {"approved"}
 
 
+def _assert_audio_bundle(client: TestClient, progress: dict) -> None:
+    """两镜都有对白：每镜 audio Asset ready，progress.audio_status 为 ready。"""
+    assert progress["audio_status"] == "ready"
+    shots = progress["shots"]
+    assert len(shots) >= 2
+    run_id = progress["workflow_run"]["id"]
+    speech_keys = _idempotency_keys(progress, "speech")
+    assert all(":speech:gen" in key for key in speech_keys)
+    for shot in shots:
+        assert shot["audio_status"] == "ready"
+        assert shot["audio_asset_id"]
+        number = shot["shot_number"]
+        assert f"{run_id}:shot{number}:speech:gen0" in speech_keys
+        audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
+        assert audio_asset.status_code == 200
+        body = audio_asset.json()
+        assert body["media_type"] == "audio"
+        assert body["project_id"] == progress["project_id"]
+
+
 def _media_keys(run_id: str, kind: str, generation: int = 0) -> list[str]:
     return [
         f"{run_id}:shot{number}:{kind}:gen{generation}"
@@ -226,6 +248,7 @@ def test_happy_path_reaches_shots_approved():
 
         completed_body = _progress(client, project_id)
         _assert_media_bundle(client, completed_body)
+        _assert_audio_bundle(client, completed_body)
         assert _generation_job_count() > jobs_before
         assert _idempotency_keys(completed_body, "image") == _media_keys(
             run_id, "image"
@@ -268,6 +291,7 @@ def test_happy_path_reaches_shots_approved():
             "video_job_submitted",
             "shot_approved",
             "shots_approved",
+            "speech_job_submitted",
         } <= {event["event_type"] for event in events}
         shot_count = len(completed_body["shots"])
         assert _event_count(events, "content_approved") == 1
@@ -276,6 +300,7 @@ def test_happy_path_reaches_shots_approved():
         assert _event_count(events, "shots_approved") == 1
         assert _event_count(events, "image_job_submitted") == shot_count
         assert _event_count(events, "video_job_submitted") == shot_count
+        assert _event_count(events, "speech_job_submitted") == shot_count
         assert _event_count(events, "image_job_reused") == 0
         assert _event_count(events, "video_job_reused") == 0
         assert "completed" not in {event["event_type"] for event in events}
@@ -1127,6 +1152,26 @@ class _FailSecondShotOnce(MockMediaProvider):
         return "succeeded"
 
 
+class _FailSecondSpeechOnce(MockAudioProvider):
+    """第二镜的第一次 TTS 失败，重试抬高 generation 后可以成功。"""
+
+    def __init__(self) -> None:
+        self._failed = False
+        self._fail_ids: set[str] = set()
+
+    def submit_speech(self, *, text: str, output_path):
+        task_id = super().submit_speech(text=text, output_path=output_path)
+        if "我已经准备好继续向前" in text and not self._failed:
+            self._failed = True
+            self._fail_ids.add(task_id)
+        return task_id
+
+    def poll(self, *, provider_task_id: str):
+        if provider_task_id in self._fail_ids:
+            return "failed"
+        return "succeeded"
+
+
 def test_shot_review_resumes_by_shot_id_and_progress_shows_shots_approved():
     """两镜同时待审时必须按 shot_id 点名 interrupt，不能审到另一镜。
 
@@ -1475,6 +1520,267 @@ def test_failed_shot_retry_reenters_media_chain(monkeypatch):
         assert {item["status"] for item in completed["shots"]} == {"approved"}
 
 
+def test_audio_retry_rejects_non_failed():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "AudioRetryGuard")
+        waiting = _progress(client, project_id)
+        ready = _shot_by_number(waiting, 1)
+        assert ready["audio_status"] == "ready"
+        rejected = client.post(f"/api/v1/shots/{ready['id']}/audio-retry")
+        assert rejected.status_code == 409
+        assert "只有失败的声音可以重试" in str(rejected.json()["detail"])
+        missing = client.post(f"/api/v1/shots/{uuid.uuid4()}/audio-retry")
+        assert missing.status_code == 404
+
+
+def test_failed_audio_retry_keeps_shots_approved(monkeypatch):
+    """TTS 失败不挡视觉终态；audio-retry 后该镜 ready，progress 汇总 ready。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioRetry")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert failed["audio_status"] == "failed"
+        assert healthy["audio_status"] == "ready"
+        assert waiting["audio_status"] == "partial_failed"
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["status"] != "partial_failed"
+
+        not_failed = client.post(f"/api/v1/shots/{healthy['id']}/audio-retry")
+        assert not_failed.status_code == 409
+
+        for shot in (healthy, failed):
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+
+        approved_progress = _progress(client, project_id)
+        assert approved_progress["status"] == "shots_approved"
+        assert approved_progress["workflow_run"]["status"] == "shots_approved"
+        assert approved_progress["audio_status"] == "partial_failed"
+        assert _shot_by_number(approved_progress, 2)["audio_status"] == "failed"
+        assert _event_count(approved_progress["events"], "audio_partial_failed") == 1
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert retried.status_code == 200
+        assert retried.json()["shot_id"] == failed["id"]
+        assert retried.json()["workflow_run_id"] == run_id
+
+        done = _progress(client, project_id)
+        assert done["status"] == "shots_approved"
+        assert done["workflow_run"]["status"] == "shots_approved"
+        assert done["status"] != "failed"
+        assert done["workflow_run"]["status"] != "failed"
+        assert _shot_by_number(done, 2)["audio_status"] == "ready"
+        assert _shot_by_number(done, 1)["audio_status"] == "ready"
+        assert done["audio_status"] == "ready"
+        assert f"{run_id}:shot2:speech:gen1" in _idempotency_keys(done, "speech")
+        assert _event_count(done["events"], "audio_partial_failed") == 1
+        assert _event_count(done["events"], "audio_failed") >= 1
+        assert f"{run_id}:shot2:speech:gen1" in [
+            job["idempotency_key"]
+            for job in done["generation_jobs"]
+            if job["job_type"] == "speech" and job["status"] == "succeeded"
+        ]
+        audio_asset_id = _shot_by_number(done, 2)["audio_asset_id"]
+        assert audio_asset_id
+        audio_asset = client.get(f"/api/v1/assets/{audio_asset_id}")
+        assert audio_asset.status_code == 200
+        assert audio_asset.json()["media_type"] == "audio"
+
+        again = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert again.status_code == 409
+
+
+def test_audio_retry_during_shot_review_preserves_pending_interrupts(monkeypatch):
+    """镜头待审期间 audio-retry 不得毁掉 pending shot interrupt。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioRetryPending")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        thread_id = waiting["workflow_run"]["thread_id"]
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["workflow_run"]["status"] == "awaiting_shot_review"
+        assert failed["audio_status"] == "failed"
+        assert healthy["audio_status"] == "ready"
+        assert waiting["audio_status"] == "partial_failed"
+        assert {shot["status"] for shot in waiting["shots"]} == {
+            "awaiting_review"
+        }
+        assert _event_count(waiting["events"], "shot_approved") == 0
+        assert _event_count(waiting["events"], "shots_approved") == 0
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+        assert retried.status_code == 200
+        assert retried.json()["shot_id"] == failed["id"]
+        assert retried.json()["workflow_run_id"] == run_id
+        assert retried.json()["run_status"] == "awaiting_shot_review"
+
+        after_retry = _progress(client, project_id)
+        assert after_retry["status"] == "awaiting_shot_review"
+        assert after_retry["workflow_run"]["status"] == "awaiting_shot_review"
+        assert after_retry["status"] != "partial_failed"
+        assert {shot["status"] for shot in after_retry["shots"]} == {
+            "awaiting_review"
+        }
+        assert _shot_by_number(after_retry, 2)["audio_status"] == "ready"
+        assert _shot_by_number(after_retry, 1)["audio_status"] == "ready"
+        assert after_retry["audio_status"] == "ready"
+        assert f"{run_id}:shot2:speech:gen1" in _idempotency_keys(
+            after_retry, "speech"
+        )
+
+        snapshot = app.state.graph.get_state(
+            {"configurable": {"thread_id": thread_id}},
+            subgraphs=True,
+        )
+        pending = _pending_interrupts(snapshot)
+        assert len(pending) >= 2
+
+        for shot in (healthy, failed):
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+
+        done = _progress(client, project_id)
+        assert done["status"] == "shots_approved"
+        assert done["workflow_run"]["status"] == "shots_approved"
+        assert done["current_stage"] == "shots_approved"
+        assert {item["status"] for item in done["shots"]} == {"approved"}
+        assert _shot_by_number(done, 2)["audio_status"] == "ready"
+        assert _shot_by_number(done, 1)["audio_status"] == "ready"
+        assert done["audio_status"] == "ready"
+
+
+def test_audio_retry_invoke_failure_restores_failed_without_visual_downgrade(
+    monkeypatch,
+):
+    """invoke 失败时收回 audio_status=failed，不改视觉 Run 状态。"""
+    provider = _FailSecondSpeechOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_audio_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioRetryFail")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert failed["audio_status"] == "failed"
+        for shot in (healthy, failed):
+            assert _approve_shot(client, project_id, shot["id"]).status_code == 200
+        approved_progress = _progress(client, project_id)
+        assert approved_progress["status"] == "shots_approved"
+        assert _shot_by_number(approved_progress, 2)["audio_status"] == "failed"
+
+        with patch.object(
+            app.state.audio_graph,
+            "invoke",
+            side_effect=RuntimeError("模拟声音重试失败"),
+        ):
+            broken = client.post(f"/api/v1/shots/{failed['id']}/audio-retry")
+
+        assert broken.status_code == 500
+        assert broken.json()["detail"]["error"] == "模拟声音重试失败"
+        restored = _progress(client, project_id)
+        assert restored["status"] == "shots_approved"
+        assert restored["workflow_run"]["status"] == "shots_approved"
+        assert restored["status"] != "failed"
+        assert _shot_by_number(restored, 2)["audio_status"] == "failed"
+        assert restored["audio_status"] == "partial_failed"
+
+
+def test_audio_ready_before_shot_reviews():
+    """内容总审后、任何镜头审之前，声音已就绪，且不阻塞 awaiting_shot_review。"""
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "AudioParallel")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["current_stage"] == "await_shot_review"
+        assert waiting["workflow_run"]["status"] == "awaiting_shot_review"
+        assert waiting["audio_status"] == "ready"
+        assert {shot["audio_status"] for shot in waiting["shots"]} <= {
+            "ready",
+            "skipped",
+        }
+        assert {shot["audio_status"] for shot in waiting["shots"]} == {"ready"}
+        assert _event_count(waiting["events"], "shot_approved") == 0
+        assert _event_count(waiting["events"], "shots_approved") == 0
+        run_id = waiting["workflow_run"]["id"]
+        speech_keys = _idempotency_keys(waiting, "speech")
+        assert speech_keys == _media_keys(run_id, "speech")
+        for shot in waiting["shots"]:
+            assert shot["audio_asset_id"]
+            audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
+            assert audio_asset.status_code == 200
+            assert audio_asset.json()["media_type"] == "audio"
+
+
+def test_empty_dialogue_skips_speech_job(monkeypatch):
+    """镜 2 无对白 → audio_status=skipped，不创建 speech Job。"""
+    from ai_video.agents.runtime import run_content_step as original
+
+    def wrapped(**kwargs):
+        content = original(**kwargs)
+        if kwargs.get("role") == "storyboard":
+            content = dict(content)
+            shots = [dict(shot) for shot in content["shots"]]
+            shots[1]["dialogue_ref"] = None
+            content["shots"] = shots
+        return content
+
+    monkeypatch.setattr("ai_video.workflow.nodes.run_content_step", wrapped)
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "EmptyDialogue")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        first = _shot_by_number(waiting, 1)
+        second = _shot_by_number(waiting, 2)
+        assert first["audio_status"] == "ready"
+        assert first["audio_asset_id"]
+        assert second["audio_status"] == "skipped"
+        assert second["audio_asset_id"] is None
+        assert waiting["audio_status"] == "ready"
+        assert waiting["status"] == "awaiting_shot_review"
+        speech_keys = _idempotency_keys(waiting, "speech")
+        assert speech_keys == [f"{run_id}:shot1:speech:gen0"]
+        assert f"{run_id}:shot2:speech:gen0" not in speech_keys
+        assert _event_count(waiting["events"], "audio_skipped") == 1
+
+        for shot in waiting["shots"]:
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        _assert_media_bundle(client, completed)
+        assert completed["audio_status"] == "ready"
+        assert _shot_by_number(completed, 2)["audio_status"] == "skipped"
+        assert _idempotency_keys(completed, "speech") == [
+            f"{run_id}:shot1:speech:gen0"
+        ]
+
+
 def test_media_max_concurrency_one_still_reaches_shots_approved(monkeypatch):
     """MEDIA_MAX_CONCURRENCY=1 时两镜仍能汇合，且提交不会超过 1 路。"""
     from ai_video.config import get_settings
@@ -1612,3 +1918,44 @@ def test_real_media_reaches_shots_approved():
             )
             assert approved.status_code == 200
         _assert_media_bundle(client, _progress(client, project_id))
+
+
+@pytest.mark.audio
+def test_real_tts_reaches_shots_approved_with_audio():
+    if os.environ.get("AUDIO_MODE", "mock") != "real":
+        pytest.skip(
+            "默认跳过真 TTS。设置 AUDIO_MODE=real 且配置 AUDIO_API_* 后再运行。"
+        )
+    missing = [
+        name
+        for name in ("AUDIO_API_KEY", "AUDIO_API_BASE_URL")
+        if not os.environ.get(name)
+    ]
+    if missing:
+        pytest.skip("真 TTS 缺少配置：" + ", ".join(missing))
+
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "RealAudio")
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["audio_status"] in {"ready", "skipped"}
+        assert {shot["audio_status"] for shot in waiting["shots"]} <= {
+            "ready",
+            "skipped",
+        }
+        for shot in waiting["shots"]:
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        _assert_media_bundle(client, completed)
+        assert completed["audio_status"] in {"ready", "skipped"}
+        speech_keys = _idempotency_keys(completed, "speech")
+        assert all(":speech:gen" in key for key in speech_keys)
+        for shot in completed["shots"]:
+            if shot["audio_status"] != "ready":
+                continue
+            assert shot["audio_asset_id"]
+            audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
+            assert audio_asset.status_code == 200
+            assert audio_asset.json()["media_type"] == "audio"

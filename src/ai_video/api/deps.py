@@ -10,4 +10,9 @@ def get_graph(request: Request) -> Any:
     return request.app.state.graph
 
 
-__all__ = ["get_graph", "get_session"]
+def get_audio_graph(request: Request) -> Any:
+    """获取独立编译的声音子图，供 audio-retry 使用。"""
+    return request.app.state.audio_graph
+
+
+__all__ = ["get_audio_graph", "get_graph", "get_session"]

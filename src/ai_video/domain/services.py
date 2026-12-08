@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
+    AudioStatus,
     GenerationJobStatus,
     MediaType,
     ProjectStatus,
@@ -445,6 +446,74 @@ def media_job_idempotency_key(
     return f"{workflow_run_id}:shot{shot_number}:{kind}:gen{generation}"
 
 
+def speech_job_idempotency_key(
+    workflow_run_id: uuid.UUID,
+    shot_number: int,
+    generation: int,
+) -> str:
+    return f"{workflow_run_id}:shot{shot_number}:speech:gen{generation}"
+
+
+def resolve_shot_dialogue_text(
+    dialogue_json: dict[str, Any],
+    *,
+    dialogue_ref: str | None,
+    shot_number: int,
+) -> str | None:
+    """从当前对白 JSON 取出一镜文本；空串视为无对白。"""
+    segments = dialogue_json.get("segments")
+    if not isinstance(segments, list):
+        return None
+
+    hit: dict[str, Any] | None = None
+    if dialogue_ref:
+        for segment in segments:
+            if not isinstance(segment, dict):
+                continue
+            if (
+                segment.get("dialogue_ref") == dialogue_ref
+                or segment.get("id") == dialogue_ref
+            ):
+                hit = segment
+                break
+    else:
+        for segment in segments:
+            if not isinstance(segment, dict):
+                continue
+            if segment.get("shot_number") == shot_number:
+                hit = segment
+                break
+    if hit is None:
+        return None
+
+    raw = hit.get("text")
+    if raw is None:
+        raw = hit.get("content")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text or None
+
+
+def summarize_audio_status(shots: list[Shot]) -> str:
+    """按镜声音状态汇总到 progress.audio_status。"""
+    if not shots:
+        return AudioStatus.PENDING.value
+    values = [
+        item.audio_status.value
+        if isinstance(item.audio_status, AudioStatus)
+        else str(item.audio_status)
+        for item in shots
+    ]
+    if any(value == AudioStatus.FAILED.value for value in values):
+        return "partial_failed"
+    if any(value == AudioStatus.GENERATING.value for value in values):
+        return AudioStatus.GENERATING.value
+    if any(value == AudioStatus.PENDING.value for value in values):
+        return AudioStatus.PENDING.value
+    return AudioStatus.READY.value
+
+
 def get_or_create_generation_job(
     session: Session,
     *,
@@ -651,6 +720,8 @@ def _refresh_prior_round_shot(shot: Shot, raw: dict[str, Any]) -> None:
     fields = _shot_fields(raw)
     shot.status = ShotStatus.PENDING
     shot.approved_video_asset_id = None
+    shot.audio_status = AudioStatus.PENDING
+    shot.audio_asset_id = None
     shot.duration_seconds = fields["duration_seconds"]
     shot.visual_description = fields["visual_description"]
     shot.dialogue_ref = fields["dialogue_ref"]
@@ -819,6 +890,19 @@ def mark_shot_status(
     session.flush()
 
 
+def mark_shot_audio(
+    session: Session,
+    shot: Shot,
+    status: AudioStatus,
+    *,
+    audio_asset_id: uuid.UUID | None = None,
+) -> None:
+    shot.audio_status = status
+    if audio_asset_id is not None:
+        shot.audio_asset_id = audio_asset_id
+    session.flush()
+
+
 def mark_job_succeeded(
     session: Session, job: GenerationJob, result_uri: str
 ) -> None:
@@ -885,4 +969,5 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
         ],
         events=[WorkflowEventRead.model_validate(item) for item in events],
         shots=[ShotRead.model_validate(item) for item in shots],
+        audio_status=summarize_audio_status(shots),
     )

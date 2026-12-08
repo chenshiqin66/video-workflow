@@ -68,6 +68,15 @@ def ensure_schema(engine: Engine | None = None) -> None:
                 "ALTER TABLE workflow_runs ALTER COLUMN status TYPE VARCHAR(32)"
             )
         )
+        connection.execute(
+            text(
+                "ALTER TABLE shots ADD COLUMN IF NOT EXISTS audio_status VARCHAR(32) "
+                "DEFAULT 'pending'"
+            )
+        )
+        connection.execute(
+            text("ALTER TABLE shots ADD COLUMN IF NOT EXISTS audio_asset_id UUID")
+        )
 
 
 def get_session() -> Generator[Session, None, None]:
