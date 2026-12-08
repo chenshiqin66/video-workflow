@@ -4,6 +4,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Enum,
     Float,
@@ -21,8 +22,11 @@ from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
     GenerationJobStatus,
+    MediaType,
     ProjectStatus,
+    ReferenceSlotStatus,
     ReviewDecisionType,
+    ShotStatus,
     WorkflowRunStatus,
 )
 
@@ -159,6 +163,82 @@ class ReviewDecision(Base):
         Enum(ReviewDecisionType, values_callable=enum_values, native_enum=False)
     )
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+
+
+class Shot(Base):
+    __tablename__ = "shots"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id"), index=True
+    )
+    shot_number: Mapped[int] = mapped_column(Integer)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    visual_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dialogue_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[ShotStatus] = mapped_column(
+        Enum(ShotStatus, values_callable=enum_values, native_enum=False),
+        default=ShotStatus.PENDING,
+    )
+    approved_video_asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, nullable=True
+    )
+    sort_order: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class ReferenceSlot(Base):
+    __tablename__ = "reference_slots"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id"), index=True
+    )
+    shot_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("shots.id"), index=True)
+    slot_type: Mapped[str] = mapped_column(String(64))
+    required: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[ReferenceSlotStatus] = mapped_column(
+        Enum(ReferenceSlotStatus, values_callable=enum_values, native_enum=False),
+        default=ReferenceSlotStatus.MISSING,
+    )
+    selected_asset_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    generation_prompt_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class Asset(Base):
+    __tablename__ = "assets"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id"), index=True
+    )
+    media_type: Mapped[MediaType] = mapped_column(
+        Enum(MediaType, values_callable=enum_values, native_enum=False)
+    )
+    storage_uri: Mapped[str] = mapped_column(Text)
+    mime_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_by_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("generation_jobs.id"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now
     )

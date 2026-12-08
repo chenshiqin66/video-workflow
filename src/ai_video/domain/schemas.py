@@ -8,8 +8,11 @@ from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
     GenerationJobStatus,
+    MediaType,
     ProjectStatus,
+    ReferenceSlotStatus,
     ReviewDecisionType,
+    ShotStatus,
     WorkflowRunStatus,
 )
 
@@ -121,6 +124,46 @@ class ReviewCreate(BaseModel):
         if self.decision == ReviewDecisionType.REJECT and self.redo_from is None:
             raise ValueError("redo_from is required when decision is reject")
         return self
+
+
+class ShotRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    shot_number: int
+    duration_seconds: float | None
+    visual_description: str | None
+    dialogue_ref: str | None
+    status: ShotStatus
+    approved_video_asset_id: uuid.UUID | None
+    sort_order: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class ReferenceSlotRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    shot_id: uuid.UUID
+    slot_type: str
+    required: bool
+    status: ReferenceSlotStatus
+    selected_asset_id: uuid.UUID | None
+    generation_prompt_artifact_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AssetRead(OrmSchema):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    media_type: MediaType
+    storage_uri: str
+    mime_type: str | None
+    width: int | None
+    height: int | None
+    duration_seconds: float | None
+    created_by_job_id: uuid.UUID | None
+    created_at: datetime
 
 
 class ShotReviewCreate(BaseModel):
