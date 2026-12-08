@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 F：成片合成设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 自检完成，待用户审阅  
+> **状态：** 已批准  
 > **前置：** 切片 A–E（内容链 + 多镜视觉 + 按镜声音；视觉终态 `shots_approved` / `partial_failed`）  
 > **依据：** 需求说明书成片阶段；E 规格「视觉齐 + 声音齐 → Composition / FFmpeg」  
 > **Superpowers：** brainstorming → design（本文件）→ writing-plans（审阅通过后）
