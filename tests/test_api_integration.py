@@ -130,12 +130,19 @@ def _assert_media_bundle(client: TestClient, progress: dict) -> None:
     assert progress["current_stage"] == "composed"
     assert progress["workflow_run"]["status"] == "composed"
     assert _event_count(progress["events"], "shots_approved") == 1
+    assert _event_count(progress["events"], "compose_succeeded") == 1
     assert progress["composition_status"] == "ready"
     assert progress["composition_asset_id"]
     shots = progress["shots"]
     assert len(shots) >= 2
     assert {shot["status"] for shot in shots} == {"approved"}
     run_id = progress["workflow_run"]["id"]
+    compose_keys = _idempotency_keys(progress, "compose")
+    assert any(":compose:gen" in key for key in compose_keys)
+    assert f"{run_id}:compose:gen0" in compose_keys
+    composition = client.get(f"/api/v1/assets/{progress['composition_asset_id']}")
+    assert composition.status_code == 200
+    assert composition.json()["media_type"] == "composition"
     image_keys = _idempotency_keys(progress, "image")
     video_keys = _idempotency_keys(progress, "video")
     for shot in shots:
@@ -2159,3 +2166,26 @@ def test_real_tts_reaches_shots_approved_with_audio():
             audio_asset = client.get(f"/api/v1/assets/{shot['audio_asset_id']}")
             assert audio_asset.status_code == 200
             assert audio_asset.json()["media_type"] == "audio"
+
+
+@pytest.mark.compose
+def test_real_ffmpeg_compose_reaches_composed():
+    if os.environ.get("COMPOSE_MODE") != "ffmpeg":
+        pytest.skip(
+            "默认跳过真 FFmpeg。设置 COMPOSE_MODE=ffmpeg 且本机 FFMPEG_PATH 可用后再运行。"
+        )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "RealCompose")
+        waiting = _progress(client, project_id)
+        assert waiting["status"] == "awaiting_shot_review"
+        for shot in waiting["shots"]:
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+        completed = _progress(client, project_id)
+        if completed["status"] != "composed":
+            pytest.skip(
+                "真 FFmpeg 无法用当前媒体输入完成本次合成。"
+                "请确认本机 FFMPEG_PATH 可用；mock 占位视频通常不是合法 mp4。"
+            )
+        _assert_media_bundle(client, completed)

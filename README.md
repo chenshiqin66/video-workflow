@@ -1,13 +1,13 @@
-# AI Video — 多镜媒体
+# AI Video — 多镜媒体与成片
 
-本切片在内容链之后，把 storyboard 里的镜头放进同一条主图做媒体。默认最多 `MAX_SHOTS_PER_PROJECT=8` 镜，超出的分镜会被截断。
+本切片在内容链之后，把 storyboard 里的镜头放进同一条主图做媒体，并在视觉与声音齐套后合成一条成片。默认最多 `MAX_SHOTS_PER_PROJECT=8` 镜，超出的分镜会被截断。
 
 `creative_brief → research → story_outline → script → dialogue → storyboard`
-→ 内容总审后并行 TTS → 各镜首帧图 → 视频提示词 → 视频 → 按镜审核 → 汇合。
+→ 内容总审后并行 TTS → 各镜首帧图 → 视频提示词 → 视频 → 按镜审核 → 汇合 → 自动试一次成片。
 
-项目与当前 Run 的成功终态是 `shots_approved`。某一镜媒体失败、其余镜已经结束且没有生成中或待审时，终态是 `partial_failed`。这时再 `POST /runs` 会返回 409；要对失败镜头调用 `POST /api/v1/shots/{shot_id}/retry`，该镜重新待审并通过后才能再汇合。声音失败不改写上述视觉终态。
+视觉全部通过、每镜声音为 `ready` 或 `skipped`、且合成成功时，项目与当前 Run 的成功终态是 `composed`。声音未齐则停在 `shots_approved`，稍后 `POST /api/v1/projects/{id}/compose` 补跑。合成失败不降级视觉终态：仍是 `shots_approved`，progress 记 `composition_status=failed`，可再 POST。某一镜媒体失败、其余镜已经结束且没有生成中或待审时，终态是 `partial_failed`，自动路径与 POST 都不能成片。`shots_approved` / `composed` / `partial_failed` 时再 `POST /runs` 都会 409。视觉失败镜走 `POST /api/v1/shots/{shot_id}/retry`。声音失败不改写视觉终态。齐套只读镜头行，不要订阅 `audio_ready` 事件。
 
-切片 C 把成功终态写成 `shot_approved`，并且只做第 1 镜。这条主路径已经停用：对外统一是 `shots_approved`，项目里只有 1 镜时也一样。单镜通过仍会写事件 `shot_approved`，那是这一镜的里程碑，不是项目终态。`content_approved` 同样只是内容通过事件，内容批准后会继续进入媒体。等待内容审是 `awaiting_review`，等待镜头审是 `awaiting_shot_review`。
+切片 C 把成功终态写成 `shot_approved`，并且只做第 1 镜。这条主路径已经停用：对外视觉汇合是 `shots_approved`，声音齐且合成成功才是 `composed`。单镜通过仍会写事件 `shot_approved`，那是这一镜的里程碑，不是项目终态。`content_approved` 同样只是内容通过事件，内容批准后会继续进入媒体。等待内容审是 `awaiting_review`，等待镜头审是 `awaiting_shot_review`。
 
 ## 审核分流
 
@@ -92,11 +92,25 @@ docker compose -f infra/docker/docker-compose.yml down
 
 内容总审通过后，按镜 TTS 与视觉生产并行，不串在 `shots_approved` 之后。本切片不审声音，也没有 `audio-reviews`。
 
-- 视觉终态仍只反映镜头媒体：`awaiting_shot_review` / `shots_approved` / `partial_failed`。声音用 `progress.audio_status` 和每镜 `audio_status`（`pending` / `generating` / `ready` / `skipped` / `failed`），与视觉终态解耦。
-- 单镜 TTS 失败不会把项目改成 `partial_failed`。要对失败镜调用 `POST /api/v1/shots/{shot_id}/audio-retry`；只有 `audio_status=failed` 才接受，否则 409。重试后以 `progress.audio_status` 为准，不要用工作流最后一条汇合事件判断当前声音状态。
+- 视觉判定仍只反映镜头媒体：`awaiting_shot_review` / `shots_approved` / `partial_failed`。声音用 `progress.audio_status` 和每镜 `audio_status`（`pending` / `generating` / `ready` / `skipped` / `failed`），与视觉判定解耦。成片齐套读的是镜头行，不要订阅 `audio_ready` 事件：该事件在 `audio_partial_failed` 之后不会因 retry 翻新。
+- 单镜 TTS 失败不会把项目改成 `partial_failed`，也不会自动成片。要对失败镜调用 `POST /api/v1/shots/{shot_id}/audio-retry`；只有 `audio_status=failed` 才接受，否则 409。重试后以 `progress.audio_status` 为准，不要用工作流最后一条汇合事件判断当前声音状态。声音补齐后须再 `POST .../compose`，因为汇合后自动合成只试一次。
 - 无对白的镜头是 `skipped`（不是失败），不创建 speech Job。
 - `AUDIO_MODE=mock`：默认模式。占位音频写到 `STORAGE_ROOT`，Job 直接成功，不需要密钥。
 - `AUDIO_MODE=real`：走 HTTP 适配器，需要 `AUDIO_API_KEY`、`AUDIO_API_BASE_URL`、`AUDIO_API_MODEL`。缺 Key 或地址会明确失败。
 - `AUDIO_MAX_CONCURRENCY`：同一进程内同时提交的 TTS 上限，默认 `2`，不与 `MEDIA_MAX_CONCURRENCY` 抢槽。
 - 声音幂等键形如 `{run_id}:shot{n}:speech:gen{k}`。
 - 集成测试默认走 mock。带 `@pytest.mark.audio` 的真 TTS 用例看的是**进程环境变量** `AUDIO_MODE`，不是 `.env` 文件。只改 `.env` 再跑测试仍会跳过；需要在同一进程里把 `AUDIO_MODE` 设为 `real`，并配好 `AUDIO_API_*`，再执行 `pytest tests -q -m audio`。
+
+## 成片合成
+
+`join_shots` 视觉成功后会自动试一次成片，与 `POST /api/v1/projects/{project_id}/compose` 走同一函数 `compose_if_ready`。没有合成子图，也不为等待声音增加 interrupt。本切片不审成片。
+
+- 门槛：本次物化的每条 Shot `status == approved`，且 `audio_status` ∈ `ready` | `skipped`；`approved` 必须有 `approved_video_asset_id`，`ready` 必须有 `audio_asset_id`。只读镜头行，不要订阅 `audio_ready` 事件。
+- 声音未齐：保持 `shots_approved`，不写 `compose_failed`。声音补齐后再 `POST .../compose`。
+- 成功：Run / 项目为 `composed`，progress `composition_status=ready`，有 composition Asset；幂等键形如 `{run_id}:compose:gen{k}`。已 `composed` 再 POST compose 或新开 Run 均为 409。
+- 合成失败：保持 `shots_approved`，不降成 `failed` / `partial_failed`；progress `composition_status=failed`；业务失败 HTTP **200** 失败体。generation 递增后可再 POST。
+- `partial_failed`：不成片；POST compose 返回 409。
+- `skipped` 镜按该镜 `duration_seconds` 补等长静音；时长缺失或 ≤0 则该镜音轨长度 0，整片仍可成功。
+- `COMPOSE_MODE=mock`：默认模式。占位 mp4 写到 `STORAGE_ROOT/{project_id}/compose/`，Job 直接成功，不需要本机 FFmpeg。
+- `COMPOSE_MODE=ffmpeg`：调用 `FFMPEG_PATH`（默认 `ffmpeg`）按镜混音再拼接。缺可执行文件会明确失败。
+- 集成测试默认走 mock。带 `@pytest.mark.compose` 的真 FFmpeg 用例看的是**进程环境变量** `COMPOSE_MODE`，不是 `.env` 文件。只改 `.env` 再跑测试仍会跳过；需要在同一进程里把 `COMPOSE_MODE` 设为 `ffmpeg`，并保证本机 `FFMPEG_PATH` 可用，再执行 `pytest tests -q -m compose`。应用运行时的 Settings 会读 `.env`。
