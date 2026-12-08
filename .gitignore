@@ -1,0 +1,13 @@
+.worktrees/
+worktrees/
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+storage/**
+!storage/.gitkeep
+*.pyc
+.mypy_cache/
+dist/
+*.egg-info/
+.superpowers/
