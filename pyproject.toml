@@ -33,4 +33,5 @@ testpaths = ["tests"]
 markers = [
   "media: 真媒体 Provider。默认跳过，需 MEDIA_MODE=real 且配置 IMAGE_* / VIDEO_*。",
   "audio: 真 TTS Provider。默认跳过，需 AUDIO_MODE=real 且配置 AUDIO_API_*。",
+  "compose: 真 FFmpeg。默认跳过，需 COMPOSE_MODE=ffmpeg 且本机 FFMPEG_PATH 可用。",
 ]
