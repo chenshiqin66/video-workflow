@@ -93,18 +93,25 @@ def test_happy_path_approves_content_chain_without_generation_job():
         completed = client.get(f"/api/v1/projects/{project_id}/progress")
         assert completed.status_code == 200
         completed_body = completed.json()
-        assert completed_body["status"] == "content_approved"
-        assert completed_body["current_stage"] == "content_approved"
-        assert completed_body["workflow_run"]["status"] == "content_approved"
-        assert completed_body["generation_jobs"] == []
+        # 内容批准后进入媒体并停在镜头审；shot_approved 闭环留给任务 7。
+        assert completed_body["status"] == "awaiting_shot_review"
+        assert completed_body["current_stage"] == "await_shot_review"
+        assert completed_body["workflow_run"]["status"] == "awaiting_shot_review"
         assert {
-            item["status"] for item in completed_body["artifacts"]
+            job["job_type"] for job in completed_body["generation_jobs"]
+        } >= {"image", "video"}
+        assert {
+            item["status"]
+            for item in completed_body["artifacts"]
+            if item["artifact_type"] in CONTENT_TYPES
         } == {"approved"}
-        assert _generation_job_count() == jobs_before
+        assert _generation_job_count() > jobs_before
 
         artifacts = client.get(f"/api/v1/projects/{project_id}/artifacts")
         assert artifacts.status_code == 200
-        assert len(artifacts.json()) == 6
+        assert {
+            item["artifact_type"] for item in artifacts.json()
+        } >= CONTENT_TYPES
 
         events_response = client.get(f"/api/v1/projects/{project_id}/events")
         assert events_response.status_code == 200
@@ -132,7 +139,7 @@ def test_happy_path_approves_content_chain_without_generation_job():
             "content_approved",
         } <= event_types
         assert "completed" not in event_types
-        assert "media_job_completed" not in event_types
+        assert "shot_approved" not in event_types
 
         with SessionLocal() as session:
             decision = session.scalar(
@@ -240,13 +247,17 @@ def test_reject_redoes_story_and_downstream_then_approves():
         completed = client.get(
             f"/api/v1/projects/{project_id}/progress"
         ).json()
-        assert completed["status"] == "content_approved"
-        assert completed["generation_jobs"] == []
-        assert _generation_job_count() == jobs_before
+        assert completed["status"] == "awaiting_shot_review"
+        assert completed["current_stage"] == "await_shot_review"
+        assert {
+            job["job_type"] for job in completed["generation_jobs"]
+        } >= {"image", "video"}
+        assert _generation_job_count() > jobs_before
         assert {
             item["status"]
             for item in completed["artifacts"]
-            if item["status"] != "superseded"
+            if item["artifact_type"] in CONTENT_TYPES
+            and item["status"] != "superseded"
         } == {"approved"}
         events = completed["events"]
         assert "content_rejected" in {
@@ -372,6 +383,183 @@ def test_restart_resume_with_new_app_instance():
         completed = second_client.get(
             f"/api/v1/projects/{project_id}/progress"
         ).json()
-        assert completed["status"] == "content_approved"
-        assert completed["current_stage"] == "content_approved"
-        assert completed["generation_jobs"] == []
+        assert completed["status"] == "awaiting_shot_review"
+        assert completed["current_stage"] == "await_shot_review"
+        assert {
+            job["job_type"] for job in completed["generation_jobs"]
+        } >= {"image", "video"}
+
+
+def _run_to_content_review(client: TestClient, label: str) -> str:
+    project = _create_project(client, label)
+    project_id = project["id"]
+    started = client.post(f"/api/v1/projects/{project_id}/runs")
+    assert started.status_code == 201
+    progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
+    assert progress["status"] == "awaiting_review"
+    assert progress["current_stage"] == "await_content_review"
+    return project_id
+
+
+def _approve_content(client: TestClient, project_id: str) -> None:
+    review = client.post(
+        f"/api/v1/projects/{project_id}/reviews",
+        json={"decision": "approve", "comment": None},
+    )
+    assert review.status_code == 200
+
+
+def test_shot_review_on_content_gate_conflicts():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ShotOnContent")
+        response = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": None},
+        )
+        assert response.status_code == 409
+        progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert progress["status"] == "awaiting_review"
+        assert progress["current_stage"] == "await_content_review"
+
+        with SessionLocal() as session:
+            shot_reviews = session.scalar(
+                select(func.count())
+                .select_from(ReviewDecision)
+                .where(
+                    ReviewDecision.workflow_run_id
+                    == uuid.UUID(progress["workflow_run"]["id"]),
+                    ReviewDecision.target_type == "shot",
+                )
+            )
+        assert shot_reviews == 0
+
+
+def test_shot_review_validation_returns_422():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ShotReview422")
+        missing = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "reject", "comment": "重做"},
+        )
+        invalid = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={
+                "decision": "reject",
+                "comment": "重做",
+                "redo_from": "storyboard",
+            },
+        )
+        assert missing.status_code == 422
+        assert invalid.status_code == 422
+        progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert progress["status"] == "awaiting_review"
+
+
+def test_content_review_on_shot_gate_conflicts():
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "ContentOnShot")
+        _approve_content(client, project_id)
+        progress = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert progress["status"] == "awaiting_shot_review"
+        assert progress["current_stage"] == "await_shot_review"
+        job_types = {job["job_type"] for job in progress["generation_jobs"]}
+        assert {"image", "video"} <= job_types
+
+        conflict = client.post(
+            f"/api/v1/projects/{project_id}/reviews",
+            json={"decision": "approve", "comment": None},
+        )
+        assert conflict.status_code == 409
+        assert "shot-reviews" in conflict.json()["detail"]
+        still = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert still["status"] == "awaiting_shot_review"
+        assert still["current_stage"] == "await_shot_review"
+
+
+def test_shot_asset_reads_and_shot_review_approve():
+    app = create_app()
+    with TestClient(app) as client:
+        empty_project = _create_project(client, "EmptyShots")
+        empty_shots = client.get(
+            f"/api/v1/projects/{empty_project['id']}/shots"
+        )
+        assert empty_shots.status_code == 200
+        assert empty_shots.json() == []
+
+        missing_shot = client.get(f"/api/v1/shots/{uuid.uuid4()}")
+        assert missing_shot.status_code == 404
+        assert missing_shot.json()["detail"] == "镜头不存在"
+        missing_slots = client.get(
+            f"/api/v1/shots/{uuid.uuid4()}/reference-slots"
+        )
+        assert missing_slots.status_code == 404
+        missing_asset = client.get(f"/api/v1/assets/{uuid.uuid4()}")
+        assert missing_asset.status_code == 404
+        assert missing_asset.json()["detail"] == "素材不存在"
+
+        project_id = _run_to_content_review(client, "ShotReads")
+        _approve_content(client, project_id)
+        waiting = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert waiting["status"] == "awaiting_shot_review"
+        assert len(waiting["shots"]) == 1
+        shot_id = waiting["shots"][0]["id"]
+        assert waiting["shots"][0]["status"] == "awaiting_review"
+
+        shots = client.get(f"/api/v1/projects/{project_id}/shots")
+        assert shots.status_code == 200
+        assert [item["id"] for item in shots.json()] == [shot_id]
+
+        shot = client.get(f"/api/v1/shots/{shot_id}")
+        assert shot.status_code == 200
+        assert shot.json()["id"] == shot_id
+        assert shot.json()["project_id"] == project_id
+
+        slots = client.get(f"/api/v1/shots/{shot_id}/reference-slots")
+        assert slots.status_code == 200
+        slot_body = slots.json()
+        assert len(slot_body) == 1
+        assert slot_body[0]["slot_type"] == "first_frame"
+        assert slot_body[0]["status"] == "ready"
+        image_asset_id = slot_body[0]["selected_asset_id"]
+        assert image_asset_id
+
+        image_asset = client.get(f"/api/v1/assets/{image_asset_id}")
+        assert image_asset.status_code == 200
+        assert image_asset.json()["media_type"] == "image"
+        assert image_asset.json()["project_id"] == project_id
+
+        approved = client.post(
+            f"/api/v1/projects/{project_id}/shot-reviews",
+            json={"decision": "approve", "comment": "镜头通过"},
+        )
+        assert approved.status_code == 200
+        assert approved.json()["decision"] == "approve"
+        assert approved.json()["comment"] == "镜头通过"
+
+        completed = client.get(f"/api/v1/projects/{project_id}/progress").json()
+        assert completed["status"] == "shot_approved"
+        assert completed["current_stage"] == "shot_approved"
+        assert completed["workflow_run"]["status"] == "shot_approved"
+        job_types = {job["job_type"] for job in completed["generation_jobs"]}
+        assert {"image", "video"} <= job_types
+        assert completed["shots"][0]["status"] == "approved"
+        video_asset_id = completed["shots"][0]["approved_video_asset_id"]
+        assert video_asset_id
+        video_asset = client.get(f"/api/v1/assets/{video_asset_id}")
+        assert video_asset.status_code == 200
+        assert video_asset.json()["media_type"] == "video"
+
+        with SessionLocal() as session:
+            decision = session.scalar(
+                select(ReviewDecision).where(
+                    ReviewDecision.workflow_run_id
+                    == uuid.UUID(approved.json()["workflow_run_id"]),
+                    ReviewDecision.target_type == "shot",
+                )
+            )
+        assert decision is not None
+        assert str(decision.target_id) == shot_id
+        assert decision.decision.value == "approve"

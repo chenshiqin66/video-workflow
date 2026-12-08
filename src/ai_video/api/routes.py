@@ -7,15 +7,29 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ai_video.api.deps import get_graph, get_session
-from ai_video.domain.enums import ArtifactStatus, ArtifactType, WorkflowRunStatus
-from ai_video.domain.models import GenerationJob, WorkflowEvent, WorkflowRun
+from ai_video.domain.enums import (
+    ArtifactStatus,
+    ArtifactType,
+    ShotStatus,
+    WorkflowRunStatus,
+)
+from ai_video.domain.models import (
+    GenerationJob,
+    ReferenceSlot,
+    WorkflowEvent,
+    WorkflowRun,
+)
 from ai_video.domain.schemas import (
     ArtifactRead,
+    AssetRead,
     GenerationJobRead,
     ProgressRead,
     ProjectCreate,
     ProjectRead,
+    ReferenceSlotRead,
     ReviewCreate,
+    ShotRead,
+    ShotReviewCreate,
     WorkflowEventRead,
     WorkflowRunRead,
 )
@@ -26,8 +40,11 @@ from ai_video.domain.services import (
     create_review,
     get_active_run,
     get_artifact,
+    get_asset,
     get_project,
+    get_shot,
     list_artifacts,
+    list_shots_for_project,
     mark_run_failed,
     start_run,
 )
@@ -148,6 +165,11 @@ def post_review(
 ):
     _project_or_404(session, project_id)
     run = get_active_run(session, project_id)
+    if run is not None and run.status == WorkflowRunStatus.AWAITING_SHOT_REVIEW:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目正处于镜头审核，请改用 shot-reviews",
+        )
     if run is None or run.status != WorkflowRunStatus.AWAITING_REVIEW:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -200,12 +222,121 @@ def post_review(
         comment=payload.comment,
     )
     session.commit()
+    return _review_response(review, run.id)
+
+
+def _review_response(review, workflow_run_id: uuid.UUID) -> dict[str, str | None]:
     return {
         "id": str(review.id),
-        "workflow_run_id": str(run.id),
+        "workflow_run_id": str(workflow_run_id),
         "decision": review.decision.value,
         "comment": review.comment,
     }
+
+
+@router.get(
+    "/projects/{project_id}/shots",
+    response_model=list[ShotRead],
+)
+def read_project_shots(project_id: uuid.UUID, session: SessionDep):
+    _project_or_404(session, project_id)
+    return list_shots_for_project(session, project_id)
+
+
+@router.get("/shots/{shot_id}", response_model=ShotRead)
+def read_shot(shot_id: uuid.UUID, session: SessionDep):
+    shot = get_shot(session, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    return shot
+
+
+@router.get(
+    "/shots/{shot_id}/reference-slots",
+    response_model=list[ReferenceSlotRead],
+)
+def read_shot_reference_slots(shot_id: uuid.UUID, session: SessionDep):
+    shot = get_shot(session, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    return list(
+        session.scalars(
+            select(ReferenceSlot)
+            .where(ReferenceSlot.shot_id == shot.id)
+            .order_by(ReferenceSlot.created_at, ReferenceSlot.id)
+        )
+    )
+
+
+@router.get("/assets/{asset_id}", response_model=AssetRead)
+def read_asset(asset_id: uuid.UUID, session: SessionDep):
+    asset = get_asset(session, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="素材不存在")
+    return asset
+
+
+@router.post("/projects/{project_id}/shot-reviews")
+def post_shot_review(
+    project_id: uuid.UUID,
+    payload: ShotReviewCreate,
+    session: SessionDep,
+    graph: GraphDep,
+):
+    """仅在镜头审关口恢复图，并记下 target_type=shot 的审核决定。"""
+    _project_or_404(session, project_id)
+    run = get_active_run(session, project_id)
+    if run is None or run.status != WorkflowRunStatus.AWAITING_SHOT_REVIEW:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目当前不处于等待镜头审核状态",
+        )
+
+    shot = next(
+        (
+            item
+            for item in list_shots_for_project(session, project_id)
+            if item.status == ShotStatus.AWAITING_REVIEW
+        ),
+        None,
+    )
+    if shot is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="没有可审核的镜头",
+        )
+
+    try:
+        graph.invoke(
+            Command(
+                resume={
+                    "decision": payload.decision.value,
+                    "comment": payload.comment,
+                    "redo_from": payload.redo_from,
+                }
+            ),
+            config={"configurable": {"thread_id": run.thread_id}},
+        )
+    except Exception as error:
+        _persist_graph_failure(
+            session,
+            run.id,
+            error,
+            operation="shot_review_resume",
+        )
+        raise _graph_failure_response(error) from error
+
+    review = create_review(
+        session,
+        project_id=project_id,
+        workflow_run_id=run.id,
+        target_type="shot",
+        target_id=shot.id,
+        decision=payload.decision,
+        comment=payload.comment,
+    )
+    session.commit()
+    return _review_response(review, run.id)
 
 
 @router.get(

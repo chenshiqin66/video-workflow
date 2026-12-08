@@ -1,26 +1,31 @@
-# Task 6 Slice B 实施报告：API、集成测试与 README
+# Task 6 报告：镜头读接口与 shot-reviews
 
-## 状态
+## Status
 
-已完成。
+DONE
 
-## 实现摘要
+## Commit
 
-- 审核 API 改为查找当前待审的 `storyboard`，审核记录以该 Artifact ID 为目标，不再依赖旧 `CONTENT_BUNDLE`。
-- LangGraph resume 载荷新增 `redo_from`，支持从指定内容角色局部重做。
-- 集成测试覆盖六类 Artifact、`content_approved` 终态、审核事件、story 及下游重做、重启恢复、活动运行 409、审核和启动失败恢复。
-- happy path 与 reject path 均验证项目不创建新的 `GenerationJob`。
-- 新增 reject 缺失 `redo_from` 返回 422 的 API 回归测试。
-- README 更新为切片 B 内容链、总审语义、模型配置、Compose 启停和全量测试命令。
+`feat: 添加镜头/素材查询与 shot-reviews API`
 
-## 验证结果
+## 做了什么
 
-- 隔离 PostgreSQL 数据库执行 `pytest tests/test_api_integration.py -q`：8 passed。
-- 隔离 PostgreSQL 数据库执行 `pytest tests -q`：53 passed。
-- Python `compileall`：通过。
-- IDE lint：无错误。
-- `git diff --check`：通过。
+- `GET /projects/{id}/shots`、`GET /shots/{shot_id}`、`GET /shots/{shot_id}/reference-slots`、`GET /assets/{asset_id}`。镜头或素材不存在返回 404。
+- `POST /projects/{id}/shot-reviews` 仅在 `awaiting_shot_review` 时 `Command(resume=...)`，成功后写入 `ReviewDecision(target_type=shot)`，目标为状态为 `awaiting_review` 的镜头。
+- 内容审 `POST .../reviews` 在 `awaiting_shot_review` 返回 409，并提示改用 `shot-reviews`。镜头审打在内容关口 `awaiting_review` 也是 409。`ShotReviewCreate` 校验失败为 422。
+- `progress` 沿用已有聚合：媒体阶段可见 `await_shot_review` / `shot_approved`，`generation_jobs` 含 `image` 与 `video`。
+- 旧集成测试里「内容批准即 `content_approved` 且无 Job」改为停在 `awaiting_shot_review`。镜头驳回重跑、重启恢复仍留给任务 7。
 
-## 环境说明
+## 测试
 
-默认本地数据库残留旧版本产生的重复 `created_by_task_id`，新唯一索引会在应用启动时拒绝该脏数据。本次未删除用户数据，改用全新隔离数据库完成全量验证；旧库升级前应先清理重复记录。
+`pytest tests -q --basetemp tests/.tmp-pytest`：90 passed。
+
+先红后绿：缺路由时 shot-reviews 为 404（期望 409/422），空项目镜头列表为 404（期望 200）。内容审打在镜头关口的 409 在改路由前已由状态判断通过。
+
+## 自审
+
+- 待审视频的 asset id 不在镜头读模型里。`approved_video_asset_id` 要等通过后才有；等待期间只能从槽位拿到首帧图。客户端若只靠新读接口，审视频时不知道打哪个 `/assets/{id}`。任务 7 或后续应在 progress/shot 上露出当前 `video_asset_id`。
+- 审核决定在图恢复成功之后才插入。进程若在图提交后、决定写入前退出，关口已经走过，但没有 `ReviewDecision`。内容审是同一模式。
+- 422 发生在状态判断之前。人在内容关口提交非法镜头审体，得到 422 而不是 409。
+- 镜头目标按「状态为 awaiting_review 的第一支镜头」选取，不读 interrupt 里的 `shot_id`。本切片只有 shot 1；多镜时会审错对象。
+- 测试函数名 `test_happy_path_approves_content_chain_without_generation_job` 已与行为不符，任务 7 改写时一并换掉。
