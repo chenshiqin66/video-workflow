@@ -769,27 +769,40 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         run: WorkflowRun,
         stage: str,
     ) -> None:
-        """有镜头待审时保持 awaiting_shot_review，避免并行分支把运行打回 running。"""
-        if run.status in TERMINAL_RUN_STATUSES:
-            return
+        """先锁运行行，再重算待审镜头，最后写阶段。
+
+        并行镜头分支会各自提交。若先数镜头再写状态，后拿到锁的分支
+        会把已经进入 awaiting_shot_review 的运行盖回 running。
+        """
         session.flush()
-        awaiting = session.scalar(
-            select(Shot.id)
+        locked = session.get(
+            WorkflowRun,
+            run.id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+        if locked is None:
+            raise ValueError(f"工作流运行不存在：{run.id}")
+        if locked.status in TERMINAL_RUN_STATUSES:
+            return
+        awaiting_count = session.scalar(
+            select(func.count())
+            .select_from(Shot)
             .where(
-                Shot.project_id == run.project_id,
+                Shot.project_id == locked.project_id,
                 Shot.status == ShotStatus.AWAITING_REVIEW,
             )
-            .limit(1)
         )
-        if awaiting is not None:
+        if awaiting_count:
             set_run_stage(
                 session,
-                run,
+                locked,
                 "await_shot_review",
                 WorkflowRunStatus.AWAITING_SHOT_REVIEW,
             )
             return
-        set_run_stage(session, run, stage, WorkflowRunStatus.RUNNING)
+        # 只有锁内重算确认没有待审镜头，才允许从 awaiting_shot_review 退回 running。
+        set_run_stage(session, locked, stage, WorkflowRunStatus.RUNNING)
 
     def _load_storyboard(
         self,

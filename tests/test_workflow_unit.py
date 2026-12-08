@@ -24,14 +24,23 @@ from ai_video.domain.models import (
     Artifact,
     Asset,
     GenerationJob,
+    Project,
     ReferenceSlot,
     Shot,
     WorkflowEvent,
     WorkflowRun,
 )
-from ai_video.domain.services import create_project, create_shot, get_project, start_run
+from ai_video.domain.services import (
+    create_project,
+    create_shot,
+    get_project,
+    mark_shot_status,
+    set_run_stage,
+    start_run,
+)
 from ai_video.media.concurrency import MediaConcurrencyGate, reset_media_concurrency_gate
 from ai_video.media.providers.mock import MockMediaProvider
+import ai_video.workflow.nodes as workflow_nodes
 from ai_video.workflow.graph import build_graph
 from ai_video.workflow.nodes import WorkflowNodes
 
@@ -1051,6 +1060,163 @@ def test_fanout_uses_materialized_ids_and_records_truncation(
             )
         )
         assert stray_jobs == []
+
+
+def test_failed_branch_keeps_run_awaiting_shot_review(monkeypatch, storage_root):
+    """一镜已待审时，另一镜失败同步不得把 Run 打回 running。
+
+    后半段拿掉节点入口的行锁，并在写回前停住失败分支：待审事务若能先提交，
+    说明同步点自己没有锁住运行行。
+    """
+    project_id, run_id, _ = _create_run()
+    with SessionLocal() as session, session.begin():
+        waiting = create_shot(
+            session,
+            project_id=project_id,
+            shot_number=1,
+            visual_description="待审",
+            status=ShotStatus.AWAITING_REVIEW,
+        )
+        failing = create_shot(
+            session,
+            project_id=project_id,
+            shot_number=2,
+            visual_description="失败",
+            status=ShotStatus.GENERATING,
+        )
+        run = session.get(WorkflowRun, run_id)
+        set_run_stage(
+            session,
+            run,
+            "await_shot_review",
+            WorkflowRunStatus.AWAITING_SHOT_REVIEW,
+        )
+        waiting_id, failing_id = waiting.id, failing.id
+
+    nodes = WorkflowNodes(session_factory=SessionLocal, storage_root=storage_root)
+    failed = nodes.fail_shot_branch(
+        {
+            "project_id": str(project_id),
+            "workflow_run_id": str(run_id),
+            "shot_id": str(failing_id),
+            "shot_failure_reason": "image 生成失败",
+        }
+    )
+    assert failed["shot_results"] == [
+        {"shot_id": str(failing_id), "status": "failed"}
+    ]
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, run_id)
+        assert run.status == WorkflowRunStatus.AWAITING_SHOT_REVIEW
+        assert run.current_stage == "await_shot_review"
+        assert (
+            get_project(session, project_id).status
+            == ProjectStatus.AWAITING_SHOT_REVIEW
+        )
+        assert session.get(Shot, waiting_id).status == ShotStatus.AWAITING_REVIEW
+        assert session.get(Shot, failing_id).status == ShotStatus.FAILED
+
+    race_project_id, race_run_id, _ = _create_run()
+    with SessionLocal() as session, session.begin():
+        waiting = create_shot(
+            session,
+            project_id=race_project_id,
+            shot_number=1,
+            visual_description="稍后待审",
+            status=ShotStatus.GENERATING,
+        )
+        failing = create_shot(
+            session,
+            project_id=race_project_id,
+            shot_number=2,
+            visual_description="竞态失败",
+            status=ShotStatus.GENERATING,
+        )
+        race_waiting_id, race_failing_id = waiting.id, failing.id
+
+    reached = threading.Event()
+    release = threading.Event()
+    review_committed = threading.Event()
+    errors: list[BaseException] = []
+
+    def unlocked_load(session, project_id, run_id):
+        project = session.get(Project, project_id)
+        if project is None:
+            raise ValueError(f"项目不存在：{project_id}")
+        run = session.get(WorkflowRun, run_id)
+        if run is None or run.project_id != project_id:
+            raise ValueError(f"工作流运行不存在或不属于项目：{run_id}")
+        if run.thread_id != str(run.id):
+            raise ValueError(f"工作流 thread_id 非法：{run.thread_id}")
+        return project, run
+
+    real_set_run_stage = workflow_nodes.set_run_stage
+
+    def paused_set_run_stage(session, run, stage, status):
+        if stage == "fail_shot_branch":
+            reached.set()
+            if not release.wait(5):
+                raise TimeoutError("失败分支写回未被放行")
+        return real_set_run_stage(session, run, stage, status)
+
+    monkeypatch.setattr(WorkflowNodes, "_load_context", staticmethod(unlocked_load))
+    monkeypatch.setattr(workflow_nodes, "set_run_stage", paused_set_run_stage)
+
+    def fail_branch():
+        try:
+            nodes.fail_shot_branch(
+                {
+                    "project_id": str(race_project_id),
+                    "workflow_run_id": str(race_run_id),
+                    "shot_id": str(race_failing_id),
+                    "shot_failure_reason": "生成失败",
+                }
+            )
+        except BaseException as exc:  # noqa: BLE001 — 线程里的失败要带回主线程
+            errors.append(exc)
+
+    def publish_review():
+        try:
+            with SessionLocal() as session, session.begin():
+                # 普通 UPDATE 不会被事件插入的 KEY SHARE 挡住，用来露出「先数后写」窗口。
+                run = session.get(WorkflowRun, race_run_id)
+                shot = session.get(Shot, race_waiting_id)
+                mark_shot_status(session, shot, ShotStatus.AWAITING_REVIEW)
+                set_run_stage(
+                    session,
+                    run,
+                    "await_shot_review",
+                    WorkflowRunStatus.AWAITING_SHOT_REVIEW,
+                )
+            review_committed.set()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    fail_thread = threading.Thread(target=fail_branch)
+    review_thread = threading.Thread(target=publish_review)
+    fail_thread.start()
+    assert reached.wait(5), "失败分支没有走到状态写回"
+    review_thread.start()
+    # 同步点若没拿行锁，待审事务会在失败分支写回前提交。
+    review_committed.wait(2)
+    release.set()
+    fail_thread.join(5)
+    review_thread.join(5)
+    assert not fail_thread.is_alive()
+    assert not review_thread.is_alive()
+    assert errors == []
+    with SessionLocal() as session:
+        run = session.get(WorkflowRun, race_run_id)
+        assert run.status == WorkflowRunStatus.AWAITING_SHOT_REVIEW
+        assert run.current_stage == "await_shot_review"
+        assert (
+            get_project(session, race_project_id).status
+            == ProjectStatus.AWAITING_SHOT_REVIEW
+        )
+        assert (
+            session.get(Shot, race_waiting_id).status == ShotStatus.AWAITING_REVIEW
+        )
+        assert session.get(Shot, race_failing_id).status == ShotStatus.FAILED
 
 
 def _load_video_asset_id(session, run_id, shot_number: int):

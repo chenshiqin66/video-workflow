@@ -35,3 +35,11 @@ LangGraph 1.2.25 上实测：
 - `POST /shot-reviews` 仍用整包 `Command(resume={decision...})`，并在多镜里随便挑一条 `awaiting_review`。两镜同时待审时，LangGraph 会报 multiple pending interrupts。必须改成 `Command(resume={interrupt.id: payload})`，且 interrupt 的 `value.shot_id` 对上。
 - 成功终态已是 `shots_approved`。现有 API 集成测试仍断言 `shot_approved` 和单条 `shot_review`，会红。mock 分镜本身已经是 2 镜，不是单测补丁才变成多镜。
 - 重试用的再次 Send 还没接。本任务只把失败镜标成 `failed` 并汇合到 `partial_failed`。
+
+## 复核修复：并行同步不得打回 awaiting_shot_review
+
+`_sync_run_status` 先刷出本事务的镜头变更，再 `with_for_update` 并 `populate_existing` 锁住、刷新 WorkflowRun，然后重算 `awaiting_review`。重算不为 0 就保持 `awaiting_shot_review`；只有锁内重算为 0，才允许退回 `running`。
+
+节点入口那次锁覆盖不了这个窗口：插入事件只拿 KEY SHARE，另一分支的普通 UPDATE 仍能插在「先数后写」之间，后写的分支会把 `current_stage` 盖成 `fail_shot_branch`。
+
+测试：`test_failed_branch_keeps_run_awaiting_shot_review`。`tests/test_workflow_unit.py`：13 passed。
