@@ -657,34 +657,3 @@ def test_image_job_idempotent_on_replay(storage_root):
     assert jobs[0].provider_task_id
     assert len(image_assets) == 1
     assert str(image_assets[0].id) == first_asset["first_frame_asset_id"]
-
-
-def test_mark_content_approved_does_not_duplicate_event(
-    storage_root,
-):
-    project_id, run_id, _ = _create_run()
-    nodes = WorkflowNodes(
-        session_factory=SessionLocal,
-        storage_root=storage_root,
-    )
-    state = {
-        "project_id": str(project_id),
-        "workflow_run_id": str(run_id),
-    }
-
-    nodes.mark_content_approved(state)
-    nodes.mark_content_approved(state)
-
-    with SessionLocal() as session:
-        run = session.get(WorkflowRun, run_id)
-        completed_events = list(
-            session.scalars(
-                select(WorkflowEvent).where(
-                    WorkflowEvent.workflow_run_id == run_id,
-                    WorkflowEvent.event_type == "content_approved",
-                )
-            )
-        )
-        assert run.status == WorkflowRunStatus.CONTENT_APPROVED
-        assert run.current_stage == "content_approved"
-        assert len(completed_events) == 1

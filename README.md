@@ -75,4 +75,4 @@ docker compose -f infra/docker/docker-compose.yml down
 
 - `MEDIA_MODE=mock`：默认模式。图和视频写成 `STORAGE_ROOT` 下的占位文件，Job 直接成功，不需要密钥。
 - `MEDIA_MODE=real`：走可配置的 HTTP 适配器。图用 `IMAGE_API_KEY`、`IMAGE_API_BASE_URL`、`IMAGE_API_MODEL`；视频用 `VIDEO_API_KEY`、`VIDEO_API_BASE_URL`、`VIDEO_API_MODEL`。缺 Key 或地址会明确失败。
-- 集成测试默认走 mock。带 `@pytest.mark.media` 的真媒体用例在 `MEDIA_MODE` 不是 `real` 时跳过。需要时再执行 `pytest tests -q -m media`。
+- 集成测试默认走 mock。带 `@pytest.mark.media` 的真媒体用例看的是**进程环境变量** `MEDIA_MODE`，不是 `.env` 文件。只改 `.env` 再跑测试仍会跳过；需要在同一进程里把 `MEDIA_MODE` 设为 `real`，并配好 `IMAGE_*` / `VIDEO_*`，再执行 `pytest tests -q -m media`。应用运行时的 Settings 会读 `.env`。

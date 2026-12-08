@@ -532,11 +532,11 @@ git commit -m "feat: 对齐集成测试与 README 至 shot_approved 闭环"
 
 ### 任务 8：DoD 扫尾
 
-- [ ] 全量 `pytest tests -q` 通过  
-- [ ] 确认主路径无 `mark_content_approved` 终态边；成功为 `shot_approved`  
-- [ ] 确认默认 mock；`.env.example` 含 MEDIA/IMAGE/VIDEO  
-- [ ] 更新切片 C spec 状态为「已实现/待合并」  
-- [ ] 提交：
+- [x] 全量 `pytest tests -q` 通过  
+- [x] 确认主路径无 `mark_content_approved` 终态边；成功为 `shot_approved`  
+- [x] 确认默认 mock；`.env.example` 含 MEDIA/IMAGE/VIDEO  
+- [x] 更新切片 C spec 状态为「已实现/待合并」  
+- [x] 提交：
 
 ```bash
 git commit -m "docs: 完成切片 C DoD 验收说明"

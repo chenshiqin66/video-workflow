@@ -736,31 +736,6 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             },
         )
 
-    def mark_content_approved(self, state: GraphState) -> dict:
-        project_id, run_id = self._ids(state)
-        with self.session_factory() as session, session.begin():
-            _, run = self._load_context(session, project_id, run_id)
-            if run.status == WorkflowRunStatus.CONTENT_APPROVED:
-                return {}
-            set_run_stage(
-                session,
-                run,
-                "content_approved",
-                WorkflowRunStatus.CONTENT_APPROVED,
-            )
-            append_event(
-                session,
-                project_id=project_id,
-                workflow_run_id=run_id,
-                event_type="content_approved",
-                payload_json={
-                    "storyboard_artifact_id": state.get(
-                        "storyboard_artifact_id"
-                    )
-                },
-            )
-        return {}
-
     def _media_provider(self):
         """同一图实例复用 Provider，避免 mock/real 的进程内任务状态在 submit 与 poll 之间丢失。"""
         cached = getattr(self, "_cached_media_provider", None)

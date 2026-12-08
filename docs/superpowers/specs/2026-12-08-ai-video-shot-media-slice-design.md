@@ -1,7 +1,7 @@
 # AI 视频生成系统 — 切片 C：单镜头媒体闭环设计规格
 
 > **日期：** 2026-12-08  
-> **状态：** 已批准；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-shot-media-slice.md`  
+> **状态：** 已实现/待合并；实施计划见 `docs/superpowers/plans/2026-12-08-ai-video-shot-media-slice.md`  
 > **前置：** 切片 A（骨架）、切片 B（内容创作至 `content_approved`）  
 > **依据：** 需求说明书；切片 A/B specs  
 > **Superpowers：** brainstorming → design（本文件）→ writing-plans → 实现
@@ -59,7 +59,7 @@ materialize_shot_1
   → mark_shot_approved
 ```
 
-切片 B 的 `mark_content_approved` 节点删除或改为可选的透传节点；Run/Project 成功终态以 `shot_approved` 为准。
+切片 B 的 `mark_content_approved` 节点已从主图和 `WorkflowNodes` 删除（内容通过只写 `content_approved` 事件，不把 Run 停在该状态）。Run/Project 成功终态以 `shot_approved` 为准。
 
 ### 2.2 镜头驳回
 
@@ -180,12 +180,12 @@ POST /api/v1/projects/{project_id}/shot-reviews
 
 ### 7.2 DoD
 
-- [ ] 主图内容审后进入单镜闭环，终态 `shot_approved`  
-- [ ] Shot / ReferenceSlot / Asset / Job 主路径可用  
-- [ ] 默认 mock 测试绿；`MEDIA_MODE` 可切换  
-- [ ] 内容审与镜头审 API 分流正确  
-- [ ] README / `.env.example` 更新  
-- [ ] 本 spec 审阅通过并产出 plan  
+- [x] 主图内容审后进入单镜闭环，终态 `shot_approved`  
+- [x] Shot / ReferenceSlot / Asset / Job 主路径可用  
+- [x] 默认 mock 测试绿；`MEDIA_MODE` 可切换  
+- [x] 内容审与镜头审 API 分流正确  
+- [x] README / `.env.example` 更新  
+- [x] 本 spec 审阅通过并产出 plan  
 
 ## 8. 与前后切片关系
 
