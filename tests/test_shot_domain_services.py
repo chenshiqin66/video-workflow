@@ -403,6 +403,119 @@ def test_materialize_all_shots_creates_missing_rows_and_reuses(session):
     assert shots[2].visual_description == "第三镜"
 
 
+def test_materialize_all_shots_resets_prior_round_and_keeps_inflight(session):
+    """上一轮终态镜头进入新一轮时回到 pending；同一次运行中的镜头不动。"""
+    project = create_project(session, title="t", source_prompt="p")
+    session.flush()
+    approved = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=1,
+        visual_description="旧画面",
+        duration_seconds=1.5,
+        dialogue_ref="old-line",
+        status=ShotStatus.APPROVED,
+    )
+    failed = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=2,
+        visual_description="旧失败",
+        status=ShotStatus.FAILED,
+    )
+    rejected = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=3,
+        visual_description="旧驳回",
+        status=ShotStatus.REJECTED,
+    )
+    pending = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=4,
+        visual_description="进行中",
+        duration_seconds=2.0,
+        status=ShotStatus.PENDING,
+    )
+    generating = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=5,
+        visual_description="生成中",
+        status=ShotStatus.GENERATING,
+    )
+    awaiting = create_shot(
+        session,
+        project_id=project.id,
+        shot_number=6,
+        visual_description="待审",
+        status=ShotStatus.AWAITING_REVIEW,
+    )
+    session.flush()
+    asset = create_asset(
+        session,
+        project_id=project.id,
+        media_type=MediaType.VIDEO,
+        storage_uri="memory://old.mp4",
+    )
+    session.flush()
+    mark_shot_status(
+        session,
+        approved,
+        ShotStatus.APPROVED,
+        approved_video_asset_id=asset.id,
+    )
+    content = _storyboard(
+        {
+            "visual_description": "新的第一镜",
+            "duration_seconds": 9,
+            "dialogue_ref": "new-line",
+        },
+        {"visual_description": "新的第二镜"},
+        {"visual_description": "新的第三镜", "dialogue_ref": "d3"},
+        {"visual_description": "不该覆盖进行中"},
+        {"visual_description": "不该覆盖生成中"},
+        {"visual_description": "不该覆盖待审"},
+    )
+
+    first = materialize_all_shots(
+        session, project_id=project.id, content_json=content, limit=8
+    )
+    second = materialize_all_shots(
+        session, project_id=project.id, content_json=content, limit=8
+    )
+
+    shots = list_shots_for_project(session, project.id)
+    assert first.shot_ids == second.shot_ids
+    assert [shot.id for shot in shots] == [
+        approved.id,
+        failed.id,
+        rejected.id,
+        pending.id,
+        generating.id,
+        awaiting.id,
+    ]
+    assert shots[0].status == ShotStatus.PENDING
+    assert shots[0].approved_video_asset_id is None
+    assert shots[0].visual_description == "新的第一镜"
+    assert shots[0].duration_seconds == 9
+    assert shots[0].dialogue_ref == "new-line"
+    assert shots[1].status == ShotStatus.PENDING
+    assert shots[1].visual_description == "新的第二镜"
+    assert shots[1].dialogue_ref is None
+    assert shots[2].status == ShotStatus.PENDING
+    assert shots[2].visual_description == "新的第三镜"
+    assert shots[2].dialogue_ref == "d3"
+    assert shots[3].status == ShotStatus.PENDING
+    assert shots[3].visual_description == "进行中"
+    assert shots[3].duration_seconds == 2.0
+    assert shots[4].status == ShotStatus.GENERATING
+    assert shots[4].visual_description == "生成中"
+    assert shots[5].status == ShotStatus.AWAITING_REVIEW
+    assert shots[5].visual_description == "待审"
+
+
 def test_materialize_all_shots_caps_without_writing_truncation_event(session):
     project = create_project(session, title="t", source_prompt="p")
     session.flush()

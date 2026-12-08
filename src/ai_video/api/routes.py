@@ -2,6 +2,7 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from langgraph.graph import END
 from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -376,6 +377,17 @@ def _shot_retry_run(session: Session, shot: Shot) -> WorkflowRun | None:
     )
 
 
+def _reset_shot_retry_checkpoint(graph: Any, config: dict[str, Any]) -> None:
+    """清掉 prepare_shot_retry 写下、但 invoke 没跑完的 fork。
+
+    update_state 成功后图的下一步是 shot_branch。invoke 若中途失败，
+    数据库可以回到 partial_failed，checkpoint 仍挂着这支待执行任务。
+    下次 retry 会在脏 fork 上再写一层，第二轮进不了待审。
+    values=None 且 as_node=END 只清除待执行任务，不新开媒体分支。
+    """
+    graph.update_state(config, None, as_node=END)
+
+
 def _restore_shot_retry_failure(
     session: Session,
     run_id: uuid.UUID,
@@ -604,6 +616,7 @@ def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
     )
     session.commit()
 
+    forked = False
     try:
         # as_node 会先写 fork checkpoint，再由条件边 Send 这一镜。
         # 直接 Command(goto=Send) 时 interrupt 来不及落盘。
@@ -616,8 +629,18 @@ def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
             },
             as_node="prepare_shot_retry",
         )
+        forked = True
         graph.invoke(None, fork)
     except Exception as error:
+        if forked:
+            try:
+                # 用线程上的最新 checkpoint，而不是 fork 自己的 id。
+                # invoke 若已经往前写过一步，只回退 fork 会留下更新的脏任务。
+                _reset_shot_retry_checkpoint(graph, config)
+            except Exception as reset_error:
+                error = RuntimeError(
+                    f"{error}；checkpoint 回退失败：{reset_error}"
+                )
         _restore_shot_retry_failure(session, run_id, shot_id, error)
         raise _graph_failure_response(error) from error
 

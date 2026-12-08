@@ -302,6 +302,64 @@ def test_happy_path_reaches_shots_approved():
         }
 
 
+def test_new_run_after_shots_approved_reenters_shot_review():
+    """shots_approved 后再开运行，终态镜头必须重新待审，不能卡在 409。"""
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_shot_review(client, "Rematerialize")
+        first = _progress(client, project_id)
+        first_run_id = first["workflow_run"]["id"]
+        shot_ids = {
+            shot["shot_number"]: shot["id"] for shot in first["shots"]
+        }
+        for shot in first["shots"]:
+            assert _approve_shot(client, project_id, shot["id"]).status_code == 200
+        done = _progress(client, project_id)
+        assert done["status"] == "shots_approved"
+        previous_assets = {
+            shot["shot_number"]: shot["approved_video_asset_id"]
+            for shot in done["shots"]
+        }
+        assert all(previous_assets.values())
+
+        second = client.post(f"/api/v1/projects/{project_id}/runs")
+        assert second.status_code == 201
+        assert second.json()["id"] != first_run_id
+        assert _progress(client, project_id)["status"] == "awaiting_review"
+        _approve_content(client, project_id)
+
+        waiting = _progress(client, project_id)
+        second_run_id = waiting["workflow_run"]["id"]
+        assert second_run_id != first_run_id
+        assert waiting["status"] == "awaiting_shot_review"
+        assert waiting["current_stage"] == "await_shot_review"
+        assert {shot["status"] for shot in waiting["shots"]} == {
+            "awaiting_review"
+        }
+        assert {
+            shot["shot_number"]: shot["id"] for shot in waiting["shots"]
+        } == shot_ids
+        assert all(shot["approved_video_asset_id"] is None for shot in waiting["shots"])
+        for shot in waiting["shots"]:
+            approved = _approve_shot(client, project_id, shot["id"])
+            assert approved.status_code == 200
+
+        again = _progress(client, project_id)
+        assert again["status"] == "shots_approved"
+        assert again["workflow_run"]["id"] == second_run_id
+        assert _event_count(again["events"], "shots_approved") == 2
+        for shot in again["shots"]:
+            assert shot["status"] == "approved"
+            assert shot["approved_video_asset_id"]
+            assert (
+                shot["approved_video_asset_id"]
+                != previous_assets[shot["shot_number"]]
+            )
+        assert f"{second_run_id}:shot1:video:gen0" in _idempotency_keys(
+            again, "video"
+        )
+
+
 def test_reject_requires_redo_from():
     app = create_app()
     with TestClient(app) as client:
@@ -1248,6 +1306,64 @@ def test_shot_retry_invoke_failure_restores_partial_failed():
         assert restored["workflow_run"]["status"] == "partial_failed"
         assert _shot_by_number(restored, 2)["status"] == "failed"
         assert _event_count(restored["events"], "shot_retry_started") == 2
+
+
+def test_shot_retry_invoke_failure_clears_checkpoint_for_second_retry(
+    monkeypatch,
+):
+    """update_state 已落 fork 后 invoke 失败，第二次真实重试仍能回到待审。"""
+    provider = _FailSecondShotOnce()
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.get_media_provider",
+        lambda: provider,
+    )
+    app = create_app()
+    with TestClient(app) as client:
+        project_id = _run_to_content_review(client, "RetryCheckpoint")
+        _approve_content(client, project_id)
+        waiting = _progress(client, project_id)
+        run_id = waiting["workflow_run"]["id"]
+        thread_id = waiting["workflow_run"]["thread_id"]
+        failed = _shot_by_number(waiting, 2)
+        healthy = _shot_by_number(waiting, 1)
+        assert failed["status"] == "failed"
+        assert _approve_shot(client, project_id, healthy["id"]).status_code == 200
+        partial = _progress(client, project_id)
+        assert partial["status"] == "partial_failed"
+        assert app.state.graph.get_state(
+            {"configurable": {"thread_id": thread_id}}
+        ).next == ()
+
+        with patch(
+            "ai_video.workflow.nodes.WorkflowNodes._submit_media_job",
+            side_effect=RuntimeError("模拟重试中途失败"),
+        ):
+            broken = client.post(f"/api/v1/shots/{failed['id']}/retry")
+
+        assert broken.status_code == 500
+        assert broken.json()["detail"]["error"] == "模拟重试中途失败"
+        restored = _progress(client, project_id)
+        assert restored["status"] == "partial_failed"
+        assert restored["workflow_run"]["id"] == run_id
+        assert restored["workflow_run"]["status"] == "partial_failed"
+        assert _shot_by_number(restored, 2)["status"] == "failed"
+        assert _shot_by_number(restored, 1)["status"] == "approved"
+        assert _event_count(restored["events"], "shot_retry_failed") == 1
+        # update_state 已把下一步写成 shot_branch。失败后必须清掉，不能留着待执行任务。
+        assert app.state.graph.get_state(
+            {"configurable": {"thread_id": thread_id}}
+        ).next == ()
+
+        retried = client.post(f"/api/v1/shots/{failed['id']}/retry")
+        assert retried.status_code == 200
+        again = _progress(client, project_id)
+        assert again["status"] == "awaiting_shot_review"
+        assert again["workflow_run"]["status"] == "awaiting_shot_review"
+        assert again["workflow_run"]["id"] == run_id
+        assert _shot_by_number(again, 2)["status"] == "awaiting_review"
+        assert _shot_by_number(again, 1)["status"] == "approved"
+        assert f"{run_id}:shot2:image:gen1" in _idempotency_keys(again, "image")
+        assert f"{run_id}:shot2:video:gen1" in _idempotency_keys(again, "video")
 
 
 def test_shot_retry_rejects_newer_unrelated_run():

@@ -629,13 +629,45 @@ def _find_project_shot(
     )
 
 
+# 上一轮已经收束的镜头。同一次运行里的 pending / generating / awaiting_review
+# 不在此列，重复物化必须保持幂等。
+_PRIOR_ROUND_SHOT_STATUSES = frozenset(
+    {
+        ShotStatus.APPROVED,
+        ShotStatus.FAILED,
+        ShotStatus.REJECTED,
+    }
+)
+
+
+def _refresh_prior_round_shot(shot: Shot, raw: dict[str, Any]) -> None:
+    """新开一轮时把终态镜头打回 pending，并采用当前分镜。
+
+    不重置进行中的镜头。rejected 在同一次运行的重做窗口里也会出现，
+    但物化只发生在媒体 fan-out 之前，此时还没有镜内重做。
+    """
+    if shot.status not in _PRIOR_ROUND_SHOT_STATUSES:
+        return
+    fields = _shot_fields(raw)
+    shot.status = ShotStatus.PENDING
+    shot.approved_video_asset_id = None
+    shot.duration_seconds = fields["duration_seconds"]
+    shot.visual_description = fields["visual_description"]
+    shot.dialogue_ref = fields["dialogue_ref"]
+
+
 def get_or_create_shots(
     session: Session,
     *,
     project_id: uuid.UUID,
     shots: list[dict[str, Any]],
 ) -> list[uuid.UUID]:
-    """按 shot_number 创建缺失镜头。已有行只复用 id，不覆盖画面字段。"""
+    """按 shot_number 创建缺失镜头。
+
+    上一轮 approved / failed / rejected 会回到 pending，清掉
+    approved_video_asset_id，并用当前分镜刷新画面字段。
+    pending / generating / awaiting_review 只复用 id。
+    """
     ids: list[uuid.UUID] = []
     for raw in shots:
         if not isinstance(raw, dict):
@@ -645,6 +677,7 @@ def get_or_create_shots(
             raise ValueError(f"镜头序号必须从 1 开始：{shot_number}")
         existing = _find_project_shot(session, project_id, shot_number)
         if existing is not None:
+            _refresh_prior_round_shot(existing, raw)
             ids.append(existing.id)
             continue
         fields = _shot_fields(raw)
@@ -664,6 +697,7 @@ def get_or_create_shots(
             existing = _find_project_shot(session, project_id, shot_number)
             if existing is None:
                 raise
+            _refresh_prior_round_shot(existing, raw)
             ids.append(existing.id)
             continue
         ids.append(shot.id)
@@ -677,7 +711,10 @@ def materialize_all_shots(
     content_json: dict[str, Any],
     limit: int,
 ) -> MaterializedShots:
-    """截断分镜并物化 Shot 行。不写 shots_truncated，调用方按 truncated 决定。"""
+    """截断分镜并物化 Shot 行。不写 shots_truncated，调用方按 truncated 决定。
+
+    复用上一轮终态镜头时重置为 pending，同一次运行中的进行中镜头保持原状。
+    """
     capped = list_storyboard_shots_capped(content_json, limit=limit)
     shot_ids = get_or_create_shots(
         session, project_id=project_id, shots=capped.shots
