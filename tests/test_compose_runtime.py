@@ -126,7 +126,18 @@ def test_ffmpeg_uses_anullsrc_when_audio_skipped_or_missing(tmp_path):
     assert any("-t" in cmd and "3" in cmd for cmd in mux_cmds)
 
 
-def test_ffmpeg_zero_duration_when_missing_or_non_positive(tmp_path):
+def test_duration_seconds_floor_is_one():
+    from ai_video.compose.ffmpeg import _duration_seconds
+
+    assert _duration_seconds({"duration_seconds": None}) == 1.0
+    assert _duration_seconds({"duration_seconds": 0}) == 1.0
+    assert _duration_seconds({"duration_seconds": -1}) == 1.0
+    assert _duration_seconds({"duration_seconds": "x"}) == 1.0
+    assert _duration_seconds({}) == 1.0
+    assert _duration_seconds({"duration_seconds": 2.5}) == 2.5
+
+
+def test_ffmpeg_duration_floor_when_missing_or_non_positive(tmp_path):
     from ai_video.compose.ffmpeg import FfmpegComposer
 
     video = tmp_path / "shot.mp4"
@@ -166,7 +177,7 @@ def test_ffmpeg_zero_duration_when_missing_or_non_positive(tmp_path):
     assert len(mux_cmds) == 3
     for cmd in mux_cmds:
         t_index = cmd.index("-t")
-        assert float(cmd[t_index + 1]) == 0
+        assert float(cmd[t_index + 1]) == 1
 
 
 @pytest.mark.compose
