@@ -28,8 +28,24 @@ class Settings(BaseSettings):
     audio_mode: Literal["mock", "real"] = "mock"
     audio_api_key: str = ""
     audio_api_base_url: str = ""
-    audio_api_model: str = ""
+    # 旧字段保留。空值时运行时回退千问 TTS；默认写成该模型，避免旧调用方拿到空模型名。
+    audio_api_model: str = "qwen-audio-3.0-tts-plus"
     audio_max_concurrency: int = 2
+    qwen_api_key: str = ""
+    qwen_base_url: str = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    image_provider: str = "stub"
+    image_model: str = "wan2.7-image"
+    image_size: str = "1.5K"
+    image_ratio: str = "16:9"
+    audio_provider: str = "stub"
+    audio_voice: str = "longanlingxin"
+    audio_sample_rate: int = 24000
+    video_provider: str = "stub"
+    video_base_url: str = "https://api.ppio.com"
+    video_model: str = "MiniMax-H3-Lite"
+    video_resolution: str = "480P"
+    video_duration: int = 4
+    video_ratio: str = "16:9"
     compose_mode: Literal["mock", "ffmpeg"] = "mock"
     ffmpeg_path: str = "ffmpeg"
 
