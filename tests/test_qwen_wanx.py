@@ -101,3 +101,35 @@ def test_composite_poll_succeeds_when_either_side_succeeded():
     assert provider.poll(provider_task_id="img-1") == "succeeded"
     assert provider.poll(provider_task_id="vid-1") == "succeeded"
     assert provider.poll(provider_task_id="missing") == "failed"
+
+
+def test_composite_poll_ignores_video_side_that_always_succeeds():
+    from ai_video.media.providers.composite import CompositeMediaProvider
+
+    class _Image:
+        def submit_image(self, *, prompt, output_path):
+            del prompt, output_path
+            return "img-1"
+
+        def poll(self, *, provider_task_id):
+            if provider_task_id == "img-1":
+                return "succeeded"
+            return "failed"
+
+    class _AlwaysSucceedVideo:
+        def submit_video(self, *, prompt, first_frame_uri, output_path):
+            del prompt, first_frame_uri, output_path
+            return "vid-1"
+
+        def poll(self, *, provider_task_id):
+            del provider_task_id
+            return "succeeded"
+
+    provider = CompositeMediaProvider(image=_Image(), video=_AlwaysSucceedVideo())
+    assert provider.submit_image(prompt="cat", output_path=None) == "img-1"
+    assert provider.submit_video(
+        prompt="walk", first_frame_uri="file://x", output_path=None
+    ) == "vid-1"
+    assert provider.poll(provider_task_id="img-1") == "succeeded"
+    assert provider.poll(provider_task_id="vid-1") == "succeeded"
+    assert provider.poll(provider_task_id="unknown") != "succeeded"

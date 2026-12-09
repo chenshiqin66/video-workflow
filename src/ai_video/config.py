@@ -33,7 +33,8 @@ class Settings(BaseSettings):
     audio_max_concurrency: int = 2
     qwen_api_key: str = ""
     qwen_base_url: str = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-    image_provider: str = "stub"
+    # None 表示环境变量未设置。显式 stub/mock 不能再被 MEDIA_MODE=real 改写成千问。
+    image_provider: str | None = None
     image_model: str = "wan2.7-image"
     image_size: str = "1.5K"
     image_ratio: str = "16:9"

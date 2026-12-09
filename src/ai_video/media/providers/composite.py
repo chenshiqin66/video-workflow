@@ -7,31 +7,33 @@ MediaStatus = Literal["running", "succeeded", "failed"]
 
 
 class CompositeMediaProvider:
-    """submit 分发给对应一侧；poll 先问图，再问视频，任一侧 succeeded 即成功。"""
+    """submit 记下任务属于哪一侧；poll 只问拥有该 id 的一侧。"""
 
     def __init__(self, image, video) -> None:
         self._image = image
         self._video = video
+        self._owners: dict[str, str] = {}
 
     def submit_image(self, *, prompt: str, output_path: Path) -> str:
-        return self._image.submit_image(prompt=prompt, output_path=output_path)
+        task_id = self._image.submit_image(prompt=prompt, output_path=output_path)
+        self._owners[task_id] = "image"
+        return task_id
 
     def submit_video(
         self, *, prompt: str, first_frame_uri: str, output_path: Path
     ) -> str:
-        return self._video.submit_video(
+        task_id = self._video.submit_video(
             prompt=prompt,
             first_frame_uri=first_frame_uri,
             output_path=output_path,
         )
+        self._owners[task_id] = "video"
+        return task_id
 
     def poll(self, *, provider_task_id: str) -> MediaStatus:
-        image_status = self._image.poll(provider_task_id=provider_task_id)
-        if image_status == "succeeded":
-            return "succeeded"
-        video_status = self._video.poll(provider_task_id=provider_task_id)
-        if video_status == "succeeded":
-            return "succeeded"
-        if image_status == "running" or video_status == "running":
-            return "running"
+        owner = self._owners.get(provider_task_id)
+        if owner == "image":
+            return self._image.poll(provider_task_id=provider_task_id)
+        if owner == "video":
+            return self._video.poll(provider_task_id=provider_task_id)
         return "failed"

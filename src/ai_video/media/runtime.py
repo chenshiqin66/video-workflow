@@ -7,14 +7,17 @@ from ai_video.media.providers.mock import MockMediaProvider
 from ai_video.media.providers.qwen_wanx import QwenWanxImageProvider
 
 _QWEN_IMAGE_PROVIDERS = {"qwen", "wanx", "wan", "dashscope"}
-_STUB_IMAGE_PROVIDERS = {"stub", "mock", ""}
+_STUB_PROVIDERS = {"stub", "mock"}
+# ppio / minimax 留到任务 4 才接真视频；在此之前与 stub 一样走占位。
+_PLACEHOLDER_VIDEO_PROVIDERS = {"ppio", "minimax"}
 
 
 def get_media_provider() -> MediaProvider:
-    """双方 stub 仍返回 Mock；千问图配 stub 视频时返回 Composite。"""
+    """双方 stub 仍返回 Mock；千问图配占位视频时返回 Composite。"""
     settings = get_settings()
     if settings.media_mode not in {"mock", "real"}:
         raise RuntimeError(f"不支持的 MEDIA_MODE: {settings.media_mode}")
+    _ensure_known_video_provider(settings)
     if not _image_is_qwen(settings):
         return MockMediaProvider()
     return CompositeMediaProvider(
@@ -24,12 +27,22 @@ def get_media_provider() -> MediaProvider:
 
 
 def _image_is_qwen(settings: Settings) -> bool:
-    provider = (settings.image_provider or "stub").lower()
+    raw = settings.image_provider
+    if raw is None or not str(raw).strip():
+        return settings.media_mode == "real"
+    provider = str(raw).strip().lower()
     if provider in _QWEN_IMAGE_PROVIDERS:
         return True
-    if provider in _STUB_IMAGE_PROVIDERS and settings.media_mode == "real":
-        return True
-    return False
+    if provider in _STUB_PROVIDERS:
+        return False
+    raise RuntimeError(f"IMAGE_PROVIDER={provider} 未接入")
+
+
+def _ensure_known_video_provider(settings: Settings) -> None:
+    provider = (settings.video_provider or "").strip().lower()
+    if provider in _STUB_PROVIDERS or provider == "" or provider in _PLACEHOLDER_VIDEO_PROVIDERS:
+        return
+    raise RuntimeError(f"VIDEO_PROVIDER={provider} 未接入")
 
 
 def _qwen_image(settings: Settings) -> QwenWanxImageProvider:
