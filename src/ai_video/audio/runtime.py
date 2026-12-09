@@ -33,7 +33,8 @@ def _audio_is_qwen(settings: Settings) -> bool:
 
 def _qwen_tts(settings: Settings) -> QwenTtsProvider:
     api_key = settings.audio_api_key.strip() or settings.qwen_api_key
-    base_url = settings.audio_api_base_url.strip() or settings.qwen_base_url
+    # AUDIO_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能当作千问服务根。
+    base_url = settings.qwen_base_url
     return QwenTtsProvider(
         api_key=api_key,
         base_url=base_url,

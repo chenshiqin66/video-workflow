@@ -106,24 +106,39 @@ def test_audio_mode_real_without_provider_uses_qwen(monkeypatch):
     assert provider._sample_rate == 16000
 
 
-def test_empty_audio_provider_with_audio_mode_real_opens_qwen(monkeypatch):
+def test_qwen_speech_url_ignores_audio_api_base_url(tmp_path, monkeypatch):
+    """AUDIO_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能覆盖千问根。"""
+    qwen_base = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
     monkeypatch.setenv("AUDIO_MODE", "real")
     monkeypatch.setenv("AUDIO_PROVIDER", "")
-    monkeypatch.setenv("AUDIO_API_BASE_URL", "https://audio.example/compatible-mode/v1")
-    monkeypatch.setenv(
-        "QWEN_BASE_URL",
-        "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-    )
+    monkeypatch.setenv("AUDIO_API_BASE_URL", "https://tts.test/generate")
+    monkeypatch.setenv("QWEN_BASE_URL", qwen_base)
     monkeypatch.setenv("AUDIO_API_KEY", "audio-key")
     monkeypatch.setenv("QWEN_API_KEY", "qwen-key")
     get_settings.cache_clear()
     from ai_video.audio.providers.qwen_tts import QwenTtsProvider
     from ai_video.audio.runtime import get_audio_provider
+    from ai_video.media.qwen_urls import qwen_service_root
 
     provider = get_audio_provider()
     assert isinstance(provider, QwenTtsProvider)
-    assert provider._base_url == "https://audio.example/compatible-mode/v1"
     assert provider._api_key == "audio-key"
+    speech_url = f"{qwen_service_root(qwen_base)}{_SPEECH_PATH}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            assert str(request.url) == speech_url
+            assert "tts.test" not in str(request.url)
+            return httpx.Response(
+                200,
+                json={"output": {"audio": {"url": "https://cdn.test/a.wav"}}},
+            )
+        return httpx.Response(200, content=b"WAVDATA")
+
+    provider._transport = httpx.MockTransport(handler)
+    out = tmp_path / "a.wav"
+    provider.submit_speech(text="你好", output_path=out)
+    assert out.read_bytes() == b"WAVDATA"
 
 
 @pytest.mark.parametrize("audio_provider", ["stub", "mock"])
