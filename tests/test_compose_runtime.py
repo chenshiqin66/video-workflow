@@ -25,13 +25,12 @@ def _shot(**overrides):
     return data
 
 
-def test_mock_composer_writes_placeholder_mp4(tmp_path):
+def test_mock_composer_writes_playable_mp4(tmp_path):
     from ai_video.compose.mock import MockComposer
 
     out = tmp_path / "nested" / "compose.mp4"
     MockComposer().compose(shots=[_shot()], output_path=out)
-    assert out.exists()
-    assert out.stat().st_size > 0
+    assert b"ftyp" in out.read_bytes()[:64]
 
 
 def test_get_composer_defaults_to_mock(tmp_path, monkeypatch):
