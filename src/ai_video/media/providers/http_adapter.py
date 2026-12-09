@@ -49,8 +49,14 @@ class HttpMediaProvider:
         )
 
     def submit_video(
-        self, *, prompt: str, first_frame_uri: str, output_path: Path
+        self,
+        *,
+        prompt: str,
+        first_frame_uri: str,
+        output_path: Path,
+        duration_seconds: float | None = None,
     ) -> str:
+        del duration_seconds
         self._require_key(self._video_api_key, "VIDEO_API_KEY")
         self._require_url(self._video_api_base_url, "VIDEO_API_BASE_URL")
         return self._submit(

@@ -82,24 +82,197 @@ def test_get_media_provider_defaults_to_mock(tmp_path, monkeypatch):
     assert provider.poll(provider_task_id=task_id) == "succeeded"
 
 
+def test_qwen_image_provider_requires_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_PROVIDER", "qwen")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("QWEN_API_KEY", "")
+    monkeypatch.setenv("IMAGE_API_KEY", "")
+    get_settings.cache_clear()
+    from ai_video.media.providers.composite import CompositeMediaProvider
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert isinstance(provider, CompositeMediaProvider)
+    with pytest.raises(RuntimeError, match="QWEN_API_KEY|未配置"):
+        provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+
+
+def test_video_stub_stays_playable_even_with_video_api_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEDIA_MODE", "mock")
+    monkeypatch.setenv("IMAGE_PROVIDER", "stub")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("VIDEO_API_KEY", "secret")
+    get_settings.cache_clear()
+    from ai_video.media.providers.mock import MockMediaProvider
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert isinstance(provider, MockMediaProvider)
+    out = tmp_path / "a.mp4"
+    provider.submit_video(
+        prompt="cat",
+        first_frame_uri="file://x",
+        output_path=out,
+    )
+    assert b"ftyp" in out.read_bytes()[:64]
+
+
 def test_real_provider_requires_key(tmp_path, monkeypatch):
     monkeypatch.setenv("MEDIA_MODE", "real")
+    monkeypatch.delenv("IMAGE_PROVIDER", raising=False)
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
     monkeypatch.setenv("IMAGE_API_KEY", "")
+    monkeypatch.setenv("QWEN_API_KEY", "")
     monkeypatch.setenv("VIDEO_API_KEY", "")
-    monkeypatch.setenv("IMAGE_API_BASE_URL", "https://img.test/generate")
-    monkeypatch.setenv("VIDEO_API_BASE_URL", "https://vid.test/generate")
     get_settings.cache_clear()
     from ai_video.media.runtime import get_media_provider
 
     provider = get_media_provider()
-    with pytest.raises(RuntimeError, match="IMAGE_API_KEY"):
+    with pytest.raises(RuntimeError, match="QWEN_API_KEY|未配置"):
         provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
-    with pytest.raises(RuntimeError, match="VIDEO_API_KEY"):
+    out = tmp_path / "a.mp4"
+    provider.submit_video(
+        prompt="cat",
+        first_frame_uri="file://x",
+        output_path=out,
+    )
+    assert b"ftyp" in out.read_bytes()[:64]
+
+
+def test_empty_image_provider_with_media_mode_real_opens_qwen(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEDIA_MODE", "real")
+    monkeypatch.setenv("IMAGE_PROVIDER", "")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("IMAGE_API_KEY", "")
+    monkeypatch.setenv("QWEN_API_KEY", "")
+    get_settings.cache_clear()
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    with pytest.raises(RuntimeError, match="QWEN_API_KEY|未配置"):
+        provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+
+
+def test_unrecognized_image_provider_raises_and_skips_mock_png(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_PROVIDER", "openai")
+    monkeypatch.setenv("MEDIA_MODE", "mock")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    get_settings.cache_clear()
+    from ai_video.media.runtime import get_media_provider
+
+    out = tmp_path / "a.png"
+    with pytest.raises(RuntimeError, match="未接入"):
+        provider = get_media_provider()
+        provider.submit_image(prompt="cat", output_path=out)
+    assert not out.exists()
+
+
+def test_qwen_composite_unknown_poll_is_not_succeeded(monkeypatch):
+    monkeypatch.setenv("IMAGE_PROVIDER", "qwen")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("QWEN_API_KEY", "dummy-key")
+    monkeypatch.setenv("IMAGE_API_KEY", "")
+    get_settings.cache_clear()
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert provider.poll(provider_task_id="unknown") != "succeeded"
+
+
+@pytest.mark.parametrize("image_provider", ["stub", "mock"])
+def test_explicit_stub_image_never_calls_qwen(tmp_path, monkeypatch, image_provider):
+    monkeypatch.setenv("IMAGE_PROVIDER", image_provider)
+    monkeypatch.setenv("MEDIA_MODE", "real")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("QWEN_API_KEY", "")
+    monkeypatch.setenv("IMAGE_API_KEY", "")
+    get_settings.cache_clear()
+    from ai_video.media.providers.composite import CompositeMediaProvider
+    from ai_video.media.providers.mock import MockMediaProvider
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert isinstance(provider, (MockMediaProvider, CompositeMediaProvider))
+    out = tmp_path / "a.png"
+    task_id = provider.submit_image(prompt="cat", output_path=out)
+    assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert provider.poll(provider_task_id=task_id) == "succeeded"
+
+
+def test_unknown_video_provider_raises_not_wired(monkeypatch):
+    monkeypatch.setenv("IMAGE_PROVIDER", "stub")
+    monkeypatch.setenv("VIDEO_PROVIDER", "openai")
+    monkeypatch.setenv("MEDIA_MODE", "mock")
+    get_settings.cache_clear()
+    from ai_video.media.runtime import get_media_provider
+
+    with pytest.raises(RuntimeError, match="未接入"):
+        get_media_provider()
+
+
+def test_ppio_empty_key_is_unconfigured_not_playable_stub(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_PROVIDER", "stub")
+    monkeypatch.setenv("VIDEO_PROVIDER", "ppio")
+    monkeypatch.setenv("MEDIA_MODE", "mock")
+    monkeypatch.setenv("VIDEO_API_KEY", "")
+    get_settings.cache_clear()
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    out = tmp_path / "a.mp4"
+    with pytest.raises(RuntimeError, match="未配置"):
         provider.submit_video(
             prompt="cat",
             first_frame_uri="file://x",
-            output_path=tmp_path / "a.mp4",
+            output_path=out,
         )
+    assert not out.exists()
+
+
+def test_qwen_image_url_ignores_image_api_base_url(tmp_path, monkeypatch):
+    """IMAGE_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能覆盖千问根。"""
+    qwen_base = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    monkeypatch.setenv("IMAGE_PROVIDER", "qwen")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("IMAGE_API_BASE_URL", "https://img.test/generate")
+    monkeypatch.setenv("QWEN_BASE_URL", qwen_base)
+    monkeypatch.setenv("IMAGE_API_KEY", "image-key")
+    monkeypatch.setenv("QWEN_API_KEY", "qwen-key")
+    get_settings.cache_clear()
+    from ai_video.media.providers.composite import CompositeMediaProvider
+    from ai_video.media.qwen_urls import qwen_service_root
+    from ai_video.media.runtime import get_media_provider
+
+    generation = "/api/v1/services/aigc/multimodal-generation/generation"
+    image_url = f"{qwen_service_root(qwen_base)}{generation}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            assert str(request.url) == image_url
+            assert "img.test" not in str(request.url)
+            assert request.headers["authorization"] == "Bearer image-key"
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": [{"image": "https://cdn.test/a.png"}]
+                                }
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"PNGDATA")
+
+    provider = get_media_provider()
+    assert isinstance(provider, CompositeMediaProvider)
+    provider._image._transport = httpx.MockTransport(handler)
+    out = tmp_path / "a.png"
+    provider.submit_image(prompt="一只猫", output_path=out)
+    assert out.read_bytes() == b"PNGDATA"
 
 
 def _adapter(**overrides):

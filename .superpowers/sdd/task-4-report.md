@@ -1,45 +1,66 @@
-# 任务 4 报告：主图 fan-out / join
+# 任务 4 报告：派欧云视频
 
-## 状态
+**状态：** 完成  
+**分支：** `feat/real-providers-slice-i`  
+**说明：** `feat: 派欧云 MiniMax 生视频适配器`  
+**工作区：** `D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.worktrees\feat-real-providers-slice-i`
 
-完成。未在 LangGraph 接线上卡住。
+未改 `nodes.py`，未改 `MediaProvider` 协议，未 import 另一视频项目。未合入 `master`（切片还有任务 5）。
 
-## 做了什么
+## 产物
 
-- 父图：`await_content_review` 通过后进入 `materialize_all_shots`，只按返回的 `shot_ids` 做 `Send`。`kept_count == 0` 时 `mark_run_failed` 并结束，不进入 `join_shots`。截断写 `shots_truncated`（`original_count` / `kept_count`）。
-- 每镜媒体链在子图 `shot_branch` 里，入口仍是 `ensure_first_frame_slot`。成功走 `shot_branch_done`（镜头 `approved` + `shot_results`），Job 失败走 `fail_shot_branch`（镜头 `failed`，不把整次 Run 打成 `failed`）。
-- `join_shots`：全部 `approved` → `shots_approved`；有 `failed` 且没有进行中/待审 → `partial_failed`。
-- 主图已去掉 `materialize_shot_1` / `mark_shot_approved`。
-- `await_shot_review` 只做 `interrupt({"kind":"shot_review","shot_id":...})` 和决策分流，提交副作用不在这个节点里。
-- image/video 的 provider submit 包了 `get_media_concurrency_gate()`。幂等键用 `media_job_idempotency_key(run_id, shot_number, kind, gen)`。
-- 视频提示词的 `created_by_task_id` 改成 `{run_id}:shot{n}:video_prompt:gen{g}`。全局唯一约束下，继续用不含镜号的 `video_prompt` 键会在第二镜插入时直接冲突。
+- `src/ai_video/media/providers/ppio_minimax.py`  
+  `clamp_lite_duration(seconds, fallback=4)` 结果在 4–11。  
+  `PpioMinimaxVideoProvider.submit_video(*, prompt, first_frame_uri, output_path)`。  
+  缺 key 抛 `VIDEO_API_KEY 未配置，无法调用派欧云视频`。  
+  Root：`VIDEO_BASE_URL` 去掉末尾 `/v1`。  
+  POST `{root}/v3/minimax/v2/video_generation`，Bearer。  
+  body：`model`、`content`、`resolution`、`duration`、`ratio`。  
+  有可读首帧时 `content` 追加 `type=image_url`、`image_url.url` 为 data URL、`role=first_frame`，`ratio=adaptive`。否则只有 text，`ratio` 用配置的 `VIDEO_RATIO`。  
+  GET `{root}/v3/minimax/v2/query/video_generation/{task_id}`。`queued`/`running` 继续；`succeeded` 取 `task.content.url` 下载；`failed`/`cancelled` 抛 `RuntimeError`。  
+  默认间隔 10 秒，总超时 900 秒。测试传入 `poll_interval=0`。  
+  文件写完后该 task id 的 `poll` 为 `succeeded`，未知 id 为 `failed`。
+- `src/ai_video/media/runtime.py`  
+  `ppio`/`minimax` 用 `PpioMinimaxVideoProvider`，视频仍是 stub/mock 时用 `MockMediaProvider`。  
+  只有两侧都是占位才直接返回 Mock；任一侧为真供应商则 `CompositeMediaProvider`。  
+  未识别的 `VIDEO_PROVIDER` 仍抛 `未接入`。  
+  视频时长用 `settings.video_duration`，根地址只用 `video_base_url`，不用 `video_api_base_url`。  
+  千问生图根地址改为只用 `qwen_base_url`，不再用 `image_api_base_url`（与 TTS 同一类错误）。Key 仍是 `image_api_key` 非空优先，否则 `qwen_api_key`。
 
-## 为什么不是父图上的扁平 Send 链
+`HttpMediaProvider` 仍保留，工厂不再用它处理 qwen/ppio。
 
-LangGraph 1.2.25 上实测：
+## TDD RED
 
-1. 多条分支同时写同一个 LastValue 键（`shot_id`、`project_id` 等）会 `InvalidUpdateError`。
-2. `add_edge(A, B)` 的静态边不会被 `Command(goto=...)` 取消，失败分支会和成功边一起跑。
-3. 兄弟分支还停在 `interrupt` 时，父图节点里的 `Command(goto)` 不会把该镜送去重跑。
+```
+$env:PYTHONPATH = "...\feat-real-providers-slice-i\src"
+..\..\.venv\Scripts\python.exe -m pytest tests/test_ppio_minimax.py -q --basetemp=tests/.tmp-pytest
+```
 
-子图把镜内状态隔开，只把带 `operator.add` 的 `shot_results` 交回父图。按 interrupt id 恢复一镜、另一镜保持 pending、驳回后重跑，都在这个结构上验证过。这是接线结论，不是降级砍范围。
+8 failed：缺模块；`VIDEO_PROVIDER=ppio|minimax` 且空 key 仍写出占位视频；工厂仍返回 Mock。
 
-## 测试
+千问图 URL 回归（修之前）：
 
-`tests/test_workflow_unit.py` 以及 fan-out / 并发闸 / 镜头领域服务：34 passed。
+POST 实际打到 `https://img.test/generate/api/v1/services/aigc/multimodal-generation/generation`，期望是 `qwen_service_root(QWEN_BASE_URL)` 下的同一路径。
 
-覆盖：两镜通过到 `shots_approved`（先恢复一镜，另一镜 interrupt id 不变）；一镜驳回 video / first_frame 且另一镜资产不变；一镜生图失败 → `partial_failed` 且 `last_error` 为空；并发闸 1 仍能两镜通过；空分镜整次失败且不汇合；截断事件 + 未返回的 shot 9 不进 fan-out。
+## TDD GREEN
 
-## 交给任务 5 的断点
+```
+..\..\.venv\Scripts\python.exe -m pytest tests/test_ppio_minimax.py tests/test_media_runtime.py tests/test_qwen_wanx.py -q --basetemp=tests/.tmp-pytest
+```
 
-- `POST /shot-reviews` 仍用整包 `Command(resume={decision...})`，并在多镜里随便挑一条 `awaiting_review`。两镜同时待审时，LangGraph 会报 multiple pending interrupts。必须改成 `Command(resume={interrupt.id: payload})`，且 interrupt 的 `value.shot_id` 对上。
-- 成功终态已是 `shots_approved`。现有 API 集成测试仍断言 `shot_approved` 和单条 `shot_review`，会红。mock 分镜本身已经是 2 镜，不是单测补丁才变成多镜。
-- 重试用的再次 Send 还没接。本任务只把失败镜标成 `failed` 并汇合到 `partial_failed`。
+34 passed。
 
-## 复核修复：并行同步不得打回 awaiting_shot_review
+## 和规格的差别
 
-`_sync_run_status` 先刷出本事务的镜头变更，再 `with_for_update` 并 `populate_existing` 锁住、刷新 WorkflowRun，然后重算 `awaiting_review`。重算不为 0 就保持 `awaiting_shot_review`；只有锁内重算为 0，才允许退回 `running`。
+规格 §3.3 写时长用该镜 `duration_seconds`。节点 `submit_video` 只传 `prompt` 和 `first_frame_uri`。本任务按简报不改 `nodes.py`、不改 Protocol，适配器只用 `settings.video_duration`（默认 4）再钳到 4–11。所有镜头共用这一个秒数。
 
-节点入口那次锁覆盖不了这个窗口：插入事件只拿 KEY SHARE，另一分支的普通 UPDATE 仍能插在「先数后写」之间，后写的分支会把 `current_stage` 盖成 `fail_shot_branch`。
+## 顾虑
 
-测试：`test_failed_branch_keeps_run_awaiting_shot_review`。`tests/test_workflow_unit.py`：13 passed。
+1. **单镜时长没有进适配器。** 分镜若写了 6 秒和 10 秒，派欧云仍按 `VIDEO_DURATION` 生成。要对齐规格，下一步得在 `submit_video_job` 把 `shot.duration_seconds` 传进去。那就要改节点，并给 `submit_video` 增加可选参数；Protocol 可以不声明该参数，但调用点必须改。
+2. **钳制上限和现行 MiniMax 文档不一致。** 规格与简报要求 Lite 为 4–11 秒。MiniMax 视频 V2 文档写 `MiniMax-H3-Lite` 的 duration 是 4–15。按本任务实现，12–15 秒会被收成 11。若供应商已放宽，这条钳制会缩短成片；若派欧云网关仍只收 4–11，放宽会直接 400。需要按实际套餐确认，不要两边各信一份。
+3. **首帧用 data URL。** 官方说明建议大图走公网 URL，并写总请求体约 64MB、尽量别用 Base64。本仓库首帧是本地文件，规格要求 data URL。大 PNG 可能被拒或拖慢节点。并发闸门在 `submit_video` 整个轮询期间占着，最坏约 15 分钟。
+4. **绝对路径只要文件存在就会读，不限于 `STORAGE_ROOT`。** `resolve_asset_file_path` 会拒绝根目录外的文件。简报同时又要求 `file://` 或本地路径存在即用，单测的临时文件也不在 storage 根下，所以存在的本地文件会直接读。`storage_uri` 若被写成根外绝对路径，字节会进派欧云。
+5. **成功集合在进程内存里。** 重启后再 `poll` 已完成的 task id 会得到 `failed`，镜头会被判失败，文件可能已经写好。和万相、TTS 相同。
+6. **HTTP 错误正文没有单独截断。** `raise_for_status()` 的原文会经节点写进 `GenerationJob.error_message`。`failed`/`cancelled` 的自有消息很短。
+7. **`IMAGE_API_BASE_URL` 不再影响千问生图。** 它仍是旧适配器的完整 POST 地址。要换千问域名，改 `QWEN_BASE_URL`。`VIDEO_API_BASE_URL` 同样不影响派欧云，真视频根是 `VIDEO_BASE_URL`。
+8. **没有 5xx 重试。** 和万相、TTS 一致。旧 `HttpMediaProvider` 的两次重试不适用于这条链路。

@@ -105,11 +105,15 @@ npm run build
 
 ## 媒体配置
 
-- `MEDIA_MODE=mock`：默认模式。图和视频写成 `STORAGE_ROOT` 下的占位文件，Job 直接成功，不需要密钥。
-- `MEDIA_MODE=real`：走可配置的 HTTP 适配器。图用 `IMAGE_API_KEY`、`IMAGE_API_BASE_URL`、`IMAGE_API_MODEL`；视频用 `VIDEO_API_KEY`、`VIDEO_API_BASE_URL`、`VIDEO_API_MODEL`。缺 Key 或地址会明确失败。
-- `MEDIA_MAX_CONCURRENCY`：同一进程内同时提交的媒体任务上限，默认 `2`。
+图和视频是两套开关。默认都写本地占位文件，不调用千问，也不调用派欧云。
+
+- `IMAGE_PROVIDER`：默认 `stub`。`stub` / `mock` 把 PNG 写进 `STORAGE_ROOT`。`qwen` / `wanx` / `dashscope` 走千问万相。Key 用 `QWEN_API_KEY`；`IMAGE_API_KEY` 非空时只覆盖生图。服务根是 `QWEN_BASE_URL`（默认北京 token-plan 兼容地址）。模型与画幅：`IMAGE_MODEL`（默认 `wan2.7-image`）、`IMAGE_SIZE`（默认 `1.5K`）、`IMAGE_RATIO`（默认 `16:9`）。
+- `VIDEO_PROVIDER`：默认 `stub`，即使填了 `VIDEO_API_KEY` 也不请求派欧云，不扣费。只有 `ppio` 或 `minimax` 才走派欧云 MiniMax。`VIDEO_PROVIDER=ppio` 会按次扣费。Key 用 `VIDEO_API_KEY`，不要和千问 Key 混用。根地址是 `VIDEO_BASE_URL`（默认 `https://api.ppio.com`）。其余：`VIDEO_MODEL`（默认 `MiniMax-H3-Lite`）、`VIDEO_RESOLUTION`（默认 `480P`）、`VIDEO_DURATION`（默认 `4`）、`VIDEO_RATIO`（默认 `16:9`）。该镜 `duration_seconds` 会传给派欧云；缺失时用 `VIDEO_DURATION`，再钳到 4–11 秒。
+- `MEDIA_MODE=mock`：默认。未单独打开千问或派欧云时，图和视频都是占位文件。
+- `MEDIA_MODE=real` 且没有设置 `IMAGE_PROVIDER` 时，只打开千问生图，不会打开视频。真视频必须显式 `VIDEO_PROVIDER=ppio`。显式 `IMAGE_PROVIDER=stub` 时，即使 `MEDIA_MODE=real` 也不调用千问。
+- `MEDIA_MAX_CONCURRENCY`：同一进程内同时提交的媒体任务上限，默认 `2`。派欧云在提交函数里轮询到文件写完，这段时间一直占着并发槽。
 - `MAX_SHOTS_PER_PROJECT`：单个项目物化的镜头上限，默认 `8`。超出部分截断并记录 `shots_truncated`。
-- 集成测试默认走 mock。带 `@pytest.mark.media` 的真媒体用例看的是**进程环境变量** `MEDIA_MODE`，不是 `.env` 文件。只改 `.env` 再跑测试仍会跳过；需要在同一进程里把 `MEDIA_MODE` 设为 `real`，并配好 `IMAGE_*` / `VIDEO_*`，再执行 `pytest tests -q -m media`。应用运行时的 Settings 会读 `.env`。
+- 默认 pytest 不打真网。`@pytest.mark.media` 看的是进程环境变量，不是 `.env`。要跑这条真链路：图设为 `IMAGE_PROVIDER=qwen`（或 `MEDIA_MODE=real` 且不设 `IMAGE_PROVIDER`）并配置 `QWEN_API_KEY`，视频设为 `VIDEO_PROVIDER=ppio` 并配置 `VIDEO_API_KEY`。后者会扣费。应用运行时的 Settings 会读 `.env`。
 
 ## 声音配置
 
@@ -118,11 +122,13 @@ npm run build
 - 视觉判定仍只反映镜头媒体：`awaiting_shot_review` / `shots_approved` / `partial_failed`。声音用 `progress.audio_status` 和每镜 `audio_status`（`pending` / `generating` / `ready` / `skipped` / `failed`），与视觉判定解耦。成片齐套读的是镜头行，不要订阅 `audio_ready` 事件：该事件在 `audio_partial_failed` 之后不会因 retry 翻新。
 - 单镜 TTS 失败不会把项目改成 `partial_failed`，也不会自动成片。要对失败镜调用 `POST /api/v1/shots/{shot_id}/audio-retry`；只有 `audio_status=failed` 才接受，否则 409。重试后以 `progress.audio_status` 为准，不要用工作流最后一条汇合事件判断当前声音状态。声音补齐后须再 `POST .../compose`，因为汇合后自动合成只试一次。
 - 无对白的镜头是 `skipped`（不是失败），不创建 speech Job。
-- `AUDIO_MODE=mock`：默认模式。占位音频写到 `STORAGE_ROOT`，Job 直接成功，不需要密钥。
-- `AUDIO_MODE=real`：走 HTTP 适配器，需要 `AUDIO_API_KEY`、`AUDIO_API_BASE_URL`、`AUDIO_API_MODEL`。缺 Key 或地址会明确失败。
+- `AUDIO_PROVIDER`：默认 `stub`。`stub` / `mock` 把 WAV 写进 `STORAGE_ROOT`。`qwen` / `dashscope` 走千问 TTS。Key 用 `QWEN_API_KEY`；`AUDIO_API_KEY` 非空时只覆盖 TTS。服务根同样是 `QWEN_BASE_URL`。`AUDIO_MODEL` 默认 `qwen-audio-3.0-tts-plus`，`AUDIO_VOICE` 默认 `longanlingxin`，`AUDIO_SAMPLE_RATE` 默认 `24000`。
+- `AUDIO_MODE=mock`：默认。未把 `AUDIO_PROVIDER` 设成千问时写占位音频。
+- `AUDIO_MODE=real` 且未设置 `AUDIO_PROVIDER` 时当作 `qwen`。显式 `AUDIO_PROVIDER=stub` 时，即使 `AUDIO_MODE=real` 也不调用千问。
 - `AUDIO_MAX_CONCURRENCY`：同一进程内同时提交的 TTS 上限，默认 `2`，不与 `MEDIA_MAX_CONCURRENCY` 抢槽。
 - 声音幂等键形如 `{run_id}:shot{n}:speech:gen{k}`。
-- 集成测试默认走 mock。带 `@pytest.mark.audio` 的真 TTS 用例看的是**进程环境变量** `AUDIO_MODE`，不是 `.env` 文件。只改 `.env` 再跑测试仍会跳过；需要在同一进程里把 `AUDIO_MODE` 设为 `real`，并配好 `AUDIO_API_*`，再执行 `pytest tests -q -m audio`。
+- 运行时走千问 TTS：`AUDIO_PROVIDER=qwen`，或 `AUDIO_MODE=real` 且不设 `AUDIO_PROVIDER`，并配置 `QWEN_API_KEY`。应用运行时的 Settings 会读 `.env`。
+- `@pytest.mark.audio` 看的是进程环境变量，不是 `.env`。这条标记仍是**旧 HTTP 适配器**冒烟：需要 `AUDIO_MODE=real` 以及 `AUDIO_API_KEY`、`AUDIO_API_BASE_URL`。它不经过 `get_audio_provider()`，不能证明千问 TTS。千问走运行时开关，默认不打真网。
 
 ## 成片合成
 

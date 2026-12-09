@@ -37,6 +37,7 @@ def test_mock_provider_writes_valid_wav(tmp_path):
 
 def test_get_audio_provider_defaults_to_mock(tmp_path, monkeypatch):
     monkeypatch.setenv("AUDIO_MODE", "mock")
+    monkeypatch.delenv("AUDIO_PROVIDER", raising=False)
     get_settings.cache_clear()
     from ai_video.audio.providers.mock import MockAudioProvider
     from ai_video.audio.runtime import get_audio_provider
@@ -49,21 +50,23 @@ def test_get_audio_provider_defaults_to_mock(tmp_path, monkeypatch):
     assert provider.poll(provider_task_id=task_id) == "succeeded"
 
 
-def test_real_provider_requires_key_and_url(tmp_path, monkeypatch):
-    monkeypatch.setenv("AUDIO_MODE", "real")
-    monkeypatch.setenv("AUDIO_API_KEY", "")
-    monkeypatch.setenv("AUDIO_API_BASE_URL", "")
-    monkeypatch.setenv("AUDIO_API_MODEL", "tts-model")
-    get_settings.cache_clear()
-    from ai_video.audio.runtime import get_audio_provider
+def test_real_provider_requires_key_and_url(tmp_path):
+    """旧 HTTP 适配器直接构造。AUDIO_MODE=real 不再从工厂返回它。"""
+    from ai_video.audio.providers.http_adapter import HttpAudioProvider
 
-    provider = get_audio_provider()
+    provider = HttpAudioProvider(
+        audio_api_key="",
+        audio_api_base_url="",
+        audio_api_model="tts-model",
+    )
     with pytest.raises(RuntimeError, match="AUDIO_API_KEY"):
         provider.submit_speech(text="hi", output_path=tmp_path / "a.wav")
 
-    monkeypatch.setenv("AUDIO_API_KEY", "audio-key")
-    get_settings.cache_clear()
-    provider = get_audio_provider()
+    provider = HttpAudioProvider(
+        audio_api_key="audio-key",
+        audio_api_base_url="",
+        audio_api_model="tts-model",
+    )
     with pytest.raises(RuntimeError, match="AUDIO_API_BASE_URL"):
         provider.submit_speech(text="hi", output_path=tmp_path / "a.wav")
 
@@ -179,7 +182,7 @@ def test_http_adapter_poll_maps_running_status(tmp_path):
 def test_real_tts_skipped_unless_audio_mode_real():
     if os.environ.get("AUDIO_MODE", "mock") != "real":
         pytest.skip(
-            "默认跳过真 TTS。设置 AUDIO_MODE=real 且配置 AUDIO_API_* 后再运行。"
+            "默认跳过旧 HTTP TTS 冒烟。需 AUDIO_MODE=real 且 AUDIO_API_KEY、AUDIO_API_BASE_URL；不证明千问。"
         )
     missing = [
         name
@@ -190,7 +193,10 @@ def test_real_tts_skipped_unless_audio_mode_real():
         pytest.skip("真 TTS 缺少配置：" + ", ".join(missing))
 
     from ai_video.audio.providers.http_adapter import HttpAudioProvider
-    from ai_video.audio.runtime import get_audio_provider
 
-    provider = get_audio_provider()
+    provider = HttpAudioProvider(
+        audio_api_key=os.environ["AUDIO_API_KEY"],
+        audio_api_base_url=os.environ["AUDIO_API_BASE_URL"],
+        audio_api_model=os.environ.get("AUDIO_API_MODEL", ""),
+    )
     assert isinstance(provider, HttpAudioProvider)

@@ -1124,10 +1124,12 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         generation = self._media_generation(state, generation_key)
         stage = "submit_image_job" if kind == "image" else "submit_video_job"
         state_key = "image_job_id" if kind == "image" else "video_job_id"
+        shot_duration_seconds: float | None = None
 
         with self.session_factory() as session, session.begin():
             _, run = self._load_context(session, project_id, run_id)
             shot = self._require_shot(session, state, project_id)
+            shot_duration_seconds = shot.duration_seconds
             idempotency_key = media_job_idempotency_key(
                 run_id, shot.shot_number, kind, generation
             )
@@ -1196,6 +1198,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                             prompt=submit_prompt,
                             first_frame_uri=first_frame_uri,
                             output_path=output_path,
+                            duration_seconds=shot_duration_seconds,
                         )
             except Exception as exc:
                 reason = str(exc) or exc.__class__.__name__
