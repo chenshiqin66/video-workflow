@@ -1,111 +1,107 @@
-# Task 1 实施报告：LangGraph fan-out / 按 interrupt id resume
+# 任务 1 报告：配置、root、尺寸映射
 
-## 状态
+**状态：** 完成  
+**分支：** `feat/real-providers-slice-i`  
+**提交：** `66e717b42562d2b46cc72efa8032eaa9855ccfdd`  
+**说明：** `feat: 千问 root 与万相尺寸映射`  
+**工作区：** `D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.worktrees\feat-real-providers-slice-i`
 
-DONE
+未改 `nodes.py`，未改其他 Provider，未 import 另一视频项目。未合入 `master`（本任务只是切片 I 的第一步）。
 
-按 `interrupt.id` 单镜 resume **可用**。不需要降级 B（生产并行、审核串行化）。后续任务默认可以按 id 恢复其中一镜，另一镜保持 pending。
+## 产物
 
-本任务只加了最小 `InMemorySaver` 探针，没有改生产 `ai_video` 图，也没有改 `pyproject.toml`。
+- `tests/test_qwen_urls.py`：计划中的两个用例，原文未改。
+- `src/ai_video/media/qwen_urls.py`
+  - `qwen_service_root`：循环去掉末尾 `/compatible-mode/v1`、`/compatible-mode`、`/api/v1`。
+  - `wanx_size_parameter`：`1.5K` + `16:9` 先映射为 `1920x1080`，再换成 `1920*1080`；未知组合回退同一值。
+- `src/ai_video/config.py`：新增计划中的 Settings 字段；`audio_api_model` 默认改为 `qwen-audio-3.0-tts-plus`。旧的 `image_api_*` / `video_api_*` 仍在。
 
-## 提交
+## TDD RED
 
-`16946a9` `test: 核验 LangGraph 多镜 Send 与按 interrupt_id 单镜 resume`
+先只提交测试文件，再跑：
 
-## 环境
-
-- `langgraph==1.2.25`
-- `langgraph-checkpoint==4.3.2`
-- `pyproject.toml` 仍是 `langgraph>=0.3.0`。brief 要求环境已是 1.x 时只做文档确认，所以没有抬依赖下限。
-
-## 实现
-
-`tests/test_langgraph_fanout_resume.py`：
-
-- `Overall.shots` 经 `START` 的 conditional edge `fanout()` 发出两条 `Send("worker", {"shot_number": n})`。
-- `worker` 调用 `interrupt({"shot_number": n})`，resume 值必须是 `"ok"` 才写入 `done`。
-- 用 `invoke(..., version="v2")` 的 `GraphOutput.interrupts`，并与 `get_state(config).interrupts` 对照。
-
-## 已证明的行为
-
-1. 一次 invoke 得到 **2** 个 pending interrupt，id 不同，payload 分别是 `shot_number` 1 和 2。`get_state` 与 invoke 返回的 id 集合一致。
-2. `Command(resume={shot_1 的 interrupt.id: "ok"})` **只完成 shot 1**。shot 2 仍 pending，而且 **id 不变**。此时 `done == [1]`，部分写入已经可见。
-3. 再用 shot 2 的原 id resume 之后，interrupts 为空，`done` 为 `[1, 2]`，`next` 为空。
-4. 同一次 resume 会把 **仍未结束的 worker 从节点开头重放** 到 `interrupt()`。第一次只恢复 shot 1 时，进入序列是 `[1, 2]` 再加 `[1, 2]`。第二次只恢复 shot 2 时，**已写完的 shot 1 不会重放**，只有 shot 2 再进一次。最终进入序列 `[1, 1, 2, 2, 2]`。
-5. 现有生产写法 `Command(resume={"decision": ..., "comment": ..., "redo_from": ...})` **不是** id 映射。键不是 32 位小写十六进制时，两条都 pending 会抛 `RuntimeError`（`multiple pending interrupts`），两条 id 都保持不变。
-
-另做了一次未写入测试的探针：`Command(resume={"0"*32: "ok"})` 不抛错，两条仍 pending，`done` 仍为空。默认没有打开 strict resume，未知 id 会被静默忽略。
-
-## TDD 记录
-
-本任务的交付物就是探针，没有对应的生产实现步骤。
-
-1. 先写契约测试并运行：2 passed。说明按 id 单镜 resume 第一次就成立，不需要 xfail，也不需要降级。
-2. RED：把「另一条仍 pending 时 `done` 还不可见」写进断言后失败，这是预期的错误假设：
-
-```text
-assert mid.value["done"] == []
-E   assert [1] == []
+```
+$env:PYTHONPATH = "...\feat-real-providers-slice-i\src"
+.\.venv\Scripts\python.exe -m pytest tests/test_qwen_urls.py -q --basetemp=tests/.tmp-pytest
 ```
 
-框架在超步尚未全部结束时，已经把完成分支的 reducer 写入暴露出来。
-3. GREEN：改成 `done == [1]`，并锁住重放次数后：
+结果（退出码 2）：
 
-```text
-tests/test_langgraph_fanout_resume.py::test_resume_one_of_two_interrupts_by_id PASSED
-tests/test_langgraph_fanout_resume.py::test_plain_resume_dict_is_not_an_interrupt_id_map PASSED
-2 passed in 0.26s
+```
+ERROR tests/test_qwen_urls.py
+E   ModuleNotFoundError: No module named 'ai_video.media.qwen_urls'
+1 error in 0.27s
 ```
 
-输出没有 warning。
+失败原因是模块不存在，与计划预期一致，不是断言写错。
 
-## 文件
+## TDD GREEN
 
-- 新增：`tests/test_langgraph_fanout_resume.py`
-- 未改：`pyproject.toml`、生产图、计划与 spec（未降级，不需要旁注「审核串行化」）
+补上 `qwen_urls.py` 与 `config.py` 后再跑同一命令。
 
-## 自审
+结果（退出码 0）：
 
-- 测试断言的是真实控制流：两条 interrupt、只完成被点名的那条、id 稳定、第二次后两边都完成。不是 mock。
-- 重放次数把「未答分支会重入」和「已完成分支不会重入」分开锁住了。
-- `git diff --cached --check` 通过。测试提交时工作区是干净的。
-- 本报告覆盖了已跟踪的 `.superpowers/sdd/task-1-report.md`，因此工作区现在有这份未提交修改。brief 指定的提交只包含探针测试。
-
-## 给后续任务的约束
-
-这些不是本次探针的失败，但计划原文容易用错。
-
-1. **resume 的键是 `Interrupt.id`，不是 `shot_id`。** id 是 checkpoint namespace 的 xxh3，格式恰好是 `[0-9a-f]{32}`。带连字符的 UUID 不会被当成 id 映射，两条都 pending 时会直接报错。去掉连字符的 UUID 会被当成 id 映射，对不上就静默什么都不恢复。API 必须从 pending interrupt 里用 payload 的 `shot_id` 找到 `Interrupt.id`，再 `Command(resume={that_id: decision_payload})`。
-2. **`interrupt()` 所在节点会被重放。** 媒体提交如果写在 `interrupt()` 之前的同一个函数里，批准其中一镜会把其他仍 pending 的镜从节点开头再跑一遍。媒体节点必须先写完 output，审核 interrupt 单独成节点。
-3. **未知 id 默认不报错，也不会完成任何一镜。** 接口层要自己拒绝未知 id。核对时不要把 `get_state().interrupts` 全集当成 pending：1.2.9 可能把已完成任务留在里面。pending 是「还没有 result 的 task」上的 interrupt，或本次 `invoke` / `stream` 返回的 `.interrupts`。
-4. **依赖下限已改为 `langgraph>=1.2.0`。** 验证版本是 1.2.25。这只挡住解到 0.3.x，并不锁死 1.2.9 与 1.2.25 的 interrupt 表面差异，所以测试按上面的 pending 定义写。仓库没有锁文件，`>=1.2.0` 仍会在 1.x 内浮动。
-
-## 评审修复
-
-langgraph 1.2.25
-
-- `langgraph==1.2.25`
-- `langgraph-checkpoint==4.3.2`
-- `langgraph-prebuilt==1.1.3`
-- 解释器：`D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.venv\Scripts\python.exe`
-
-上文「未改 pyproject」只描述 `16946a9`。本次把下限从 `langgraph>=0.3.0` 改为 `langgraph>=1.2.0`。resume 一镜之后，pending 改为无 `result` 的 task 上的 interrupt，并与 `invoke(..., version="v2").interrupts` 对齐，不再单靠 `get_state().interrupts`。按 id 恢复仍只完成被点名的一镜；第二次 resume 完成另一镜。未知但格式合法的 id（`"0"*32`）不抛错，两条都保持 pending，`done` 仍为空，两条 worker 会重放。
-
-```text
-langgraph 1.2.25
-langgraph-checkpoint 4.3.2
-langgraph-prebuilt 1.1.3
-============================= test session starts =============================
-platform win32 -- Python 3.12.9, pytest-9.2.0, pluggy-1.7.0 -- D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.venv\Scripts\python.exe
-cachedir: .pytest_cache
-rootdir: D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.worktrees\feat-multi-shot-slice-d
-configfile: pyproject.toml
-plugins: anyio-4.16.0, langsmith-0.16.9
-collecting ... collected 3 items
-
-tests/test_langgraph_fanout_resume.py::test_resume_one_of_two_interrupts_by_id PASSED [ 33%]
-tests/test_langgraph_fanout_resume.py::test_plain_resume_dict_is_not_an_interrupt_id_map PASSED [ 66%]
-tests/test_langgraph_fanout_resume.py::test_unknown_interrupt_id_does_not_complete_either_shot PASSED [100%]
-
-============================== 3 passed in 0.32s ==============================
 ```
+..                                                                       [100%]
+2 passed in 0.08s
+```
+
+提交前工作区干净（`git status --short` 无输出）。
+
+## 计划外抽查（未写入测试）
+
+用解释器确认过：
+
+- `https://h/compatible-mode` → `https://h`
+- `https://h/api/v1` 与带末尾斜杠 → `https://h`
+- `wanx_size_parameter("2K", "1:1")` → `1920*1080`
+- `Settings(_env_file=None)` 的新字段默认值与规格表一致
+
+## 顾虑
+
+1. **尺寸矩阵只有默认一格。** 规格写的是「至少含 1.5K/16:9」。其它档位和比例会静默回退 `1920*1080`，不会报错。若后续配置改成 `1K` 或 `9:16`，请求仍是横屏 1080p。
+2. **去掉 `/compatible-mode` 与 `/api/v1` 没有进 pytest。** 计划里的测试文件只覆盖 `/compatible-mode/v1`。这两条后缀目前只靠上面的手工断言。
+3. **Settings 新字段没有测试。** `tests/test_qwen_urls.py` 不导入 `config.py`。默认值写错时，本任务的测试仍然全绿。
+4. **`audio_api_model` 默认从空字符串改成千问 TTS 模型名。** 这是计划为了少破坏而要求的。旧的 `HttpAudioProvider` 在 `AUDIO_MODE=real` 且未显式设模型时，现在会把 `qwen-audio-3.0-tts-plus` 发给旧的 HTTP 适配器，而千问 TTS 适配器要到后面的任务才接上。
+5. **大小写不归一。** `1.5k` 或 `16：9` 会走回退，不会映射到别的分辨率，但也不会报错。
+
+## 评审修复：`AUDIO_MODEL` 绑到 `audio_model`
+
+上文顾虑 4 已修。规格 §4 的 `AUDIO_MODEL` 默认 `qwen-audio-3.0-tts-plus` 原来写在 `audio_api_model` 上；`extra=ignore` 会丢掉环境变量 `AUDIO_MODEL`。旧 `HttpAudioProvider` 仍读 `audio_api_model`，因此模型名已改回空字符串，千问 TTS 名只放在新字段 `audio_model`。未改尺寸矩阵，未开始任务 2。`.env.example` 仍只有 `AUDIO_API_MODEL`，没有 `AUDIO_MODEL`；不设环境变量时默认值仍生效。
+
+### TDD RED
+
+只改 `tests/test_audio_enums_config.py` 后：
+
+```
+$env:PYTHONPATH = "D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.worktrees\feat-real-providers-slice-i\src"
+D:\myAIrepo\fromGrokBot\mutil-agents-for-video-chatGPT-grok\.venv\Scripts\python.exe -m pytest tests/test_qwen_urls.py tests/test_audio_enums_config.py -q --basetemp=tests/.tmp-pytest
+```
+
+结果（退出码 1）：
+
+```
+....FF.                                                                  [100%]
+FAILED tests/test_audio_enums_config.py::test_audio_settings_defaults
+FAILED tests/test_audio_enums_config.py::test_audio_model_binds_audio_model_env
+AttributeError: 'Settings' object has no attribute 'audio_model'
+2 failed, 5 passed in 0.29s
+```
+
+补上 `audio_model`、尚未把 `audio_api_model` 改回空字符串时，环境变量用例已通过，默认值用例仍失败：
+
+```
+AssertionError: assert 'qwen-audio-3.0-tts-plus' == ''
+1 failed, 1 passed in 0.23s
+```
+
+### TDD GREEN
+
+`audio_api_model` 恢复为 `""` 后，同一条覆盖命令（退出码 0）：
+
+```
+.......                                                                  [100%]
+7 passed in 0.08s
+```
+
+覆盖用例：`Settings(_env_file=None)` 断言 `audio_model == "qwen-audio-3.0-tts-plus"` 且 `audio_api_model == ""`；`monkeypatch.setenv("AUDIO_MODEL")` + `get_settings.cache_clear()` 断言读到该环境变量。

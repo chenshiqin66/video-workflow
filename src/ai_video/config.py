@@ -28,8 +28,8 @@ class Settings(BaseSettings):
     audio_mode: Literal["mock", "real"] = "mock"
     audio_api_key: str = ""
     audio_api_base_url: str = ""
-    # 旧字段保留。空值时运行时回退千问 TTS；默认写成该模型，避免旧调用方拿到空模型名。
-    audio_api_model: str = "qwen-audio-3.0-tts-plus"
+    # 旧 HTTP 适配器仍读此字段。千问 TTS 模型名在 audio_model（环境变量 AUDIO_MODEL）。
+    audio_api_model: str = ""
     audio_max_concurrency: int = 2
     qwen_api_key: str = ""
     qwen_base_url: str = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     image_size: str = "1.5K"
     image_ratio: str = "16:9"
     audio_provider: str = "stub"
+    audio_model: str = "qwen-audio-3.0-tts-plus"
     audio_voice: str = "longanlingxin"
     audio_sample_rate: int = 24000
     video_provider: str = "stub"
