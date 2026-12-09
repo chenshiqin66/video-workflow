@@ -67,7 +67,7 @@ def _qwen_image(settings: Settings) -> QwenWanxImageProvider:
 
 def _ppio_video(settings: Settings) -> PpioMinimaxVideoProvider:
     # VIDEO_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能当作派欧云根。
-    # 本切片不改节点，时长只用 VIDEO_DURATION，不用单镜 duration_seconds。
+    # 单镜时长由 submit_video(duration_seconds=...) 传入；缺省回退 VIDEO_DURATION。
     return PpioMinimaxVideoProvider(
         api_key=settings.video_api_key,
         base_url=settings.video_base_url,

@@ -16,9 +16,14 @@ class MockMediaProvider:
         return uuid.uuid4().hex
 
     def submit_video(
-        self, *, prompt: str, first_frame_uri: str, output_path: Path
+        self,
+        *,
+        prompt: str,
+        first_frame_uri: str,
+        output_path: Path,
+        duration_seconds: float | None = None,
     ) -> str:
-        del prompt, first_frame_uri
+        del prompt, first_frame_uri, duration_seconds
         copy_playable_video(output_path)
         return uuid.uuid4().hex
 

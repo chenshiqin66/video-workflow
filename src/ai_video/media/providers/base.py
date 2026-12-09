@@ -11,9 +11,17 @@ class MediaProvider(Protocol):
         """提交生图任务，返回 provider_task_id。mock 可立即写文件。"""
 
     def submit_video(
-        self, *, prompt: str, first_frame_uri: str, output_path: Path
+        self,
+        *,
+        prompt: str,
+        first_frame_uri: str,
+        output_path: Path,
+        duration_seconds: float | None = None,
     ) -> str:
-        """提交生视频任务，返回 provider_task_id。"""
+        """提交生视频任务，返回 provider_task_id。
+
+        duration_seconds 是本仓库该镜时长。未传时由具体适配器回退到配置。
+        """
 
     def poll(
         self, *, provider_task_id: str

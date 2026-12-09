@@ -70,7 +70,12 @@ class PpioMinimaxVideoProvider:
         self._succeeded: set[str] = set()
 
     def submit_video(
-        self, *, prompt: str, first_frame_uri: str, output_path: Path
+        self,
+        *,
+        prompt: str,
+        first_frame_uri: str,
+        output_path: Path,
+        duration_seconds: float | None = None,
     ) -> str:
         if not self._api_key.strip():
             raise RuntimeError("VIDEO_API_KEY 未配置，无法调用派欧云视频")
@@ -89,7 +94,9 @@ class PpioMinimaxVideoProvider:
             "model": self._model,
             "content": content,
             "resolution": self._resolution,
-            "duration": clamp_lite_duration(self._duration),
+            "duration": clamp_lite_duration(
+                self._duration if duration_seconds is None else duration_seconds
+            ),
             "ratio": "adaptive" if frame is not None else self._ratio,
         }
         root = ppio_service_root(self._base_url)

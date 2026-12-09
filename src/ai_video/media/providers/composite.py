@@ -20,12 +20,18 @@ class CompositeMediaProvider:
         return task_id
 
     def submit_video(
-        self, *, prompt: str, first_frame_uri: str, output_path: Path
+        self,
+        *,
+        prompt: str,
+        first_frame_uri: str,
+        output_path: Path,
+        duration_seconds: float | None = None,
     ) -> str:
         task_id = self._video.submit_video(
             prompt=prompt,
             first_frame_uri=first_frame_uri,
             output_path=output_path,
+            duration_seconds=duration_seconds,
         )
         self._owners[task_id] = "video"
         return task_id

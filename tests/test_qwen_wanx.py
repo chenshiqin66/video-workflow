@@ -84,8 +84,8 @@ def test_composite_poll_succeeds_when_either_side_succeeded():
             return "failed"
 
     class _Video:
-        def submit_video(self, *, prompt, first_frame_uri, output_path):
-            del prompt, first_frame_uri, output_path
+        def submit_video(self, *, prompt, first_frame_uri, output_path, duration_seconds=None):
+            del prompt, first_frame_uri, output_path, duration_seconds
             return "vid-1"
 
         def poll(self, *, provider_task_id):
@@ -117,8 +117,8 @@ def test_composite_poll_ignores_video_side_that_always_succeeds():
             return "failed"
 
     class _AlwaysSucceedVideo:
-        def submit_video(self, *, prompt, first_frame_uri, output_path):
-            del prompt, first_frame_uri, output_path
+        def submit_video(self, *, prompt, first_frame_uri, output_path, duration_seconds=None):
+            del prompt, first_frame_uri, output_path, duration_seconds
             return "vid-1"
 
         def poll(self, *, provider_task_id):

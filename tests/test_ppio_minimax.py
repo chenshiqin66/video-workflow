@@ -27,6 +27,48 @@ def test_clamp_lite_duration_bounds():
     assert clamp_lite_duration(6) == 6
 
 
+def test_submit_video_duration_seconds_overrides_settings(tmp_path):
+    """单镜 duration_seconds=6 时，POST body 的 duration 是 6，不用构造时的 VIDEO_DURATION。"""
+    from ai_video.media.providers.ppio_minimax import PpioMinimaxVideoProvider
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"task_id": "t1"})
+        if request.url.path == _QUERY_PATH:
+            return httpx.Response(
+                200,
+                json={
+                    "task": {
+                        "status": "succeeded",
+                        "content": {"url": "https://cdn.test/v.mp4"},
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"MP4DATA")
+
+    provider = PpioMinimaxVideoProvider(
+        api_key="vid-key",
+        base_url="https://api.ppio.com",
+        model="MiniMax-H3-Lite",
+        resolution="480P",
+        duration=4,
+        ratio="16:9",
+        transport=httpx.MockTransport(handler),
+        poll_interval=0,
+        poll_timeout=30,
+    )
+    provider.submit_video(
+        prompt="猫走路",
+        first_frame_uri=str(tmp_path / "missing.png"),
+        output_path=tmp_path / "a.mp4",
+        duration_seconds=6,
+    )
+    assert seen["body"]["duration"] == 6
+
+
 def test_submit_video_polls_then_writes_file(tmp_path):
     from ai_video.media.providers.ppio_minimax import PpioMinimaxVideoProvider
 
