@@ -38,7 +38,8 @@ class Settings(BaseSettings):
     image_model: str = "wan2.7-image"
     image_size: str = "1.5K"
     image_ratio: str = "16:9"
-    audio_provider: str = "stub"
+    # None 表示环境变量未设置。显式 stub/mock 不能再被 AUDIO_MODE=real 改写成千问。
+    audio_provider: str | None = None
     audio_model: str = "qwen-audio-3.0-tts-plus"
     audio_voice: str = "longanlingxin"
     audio_sample_rate: int = 24000

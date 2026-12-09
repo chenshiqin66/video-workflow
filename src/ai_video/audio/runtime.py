@@ -1,20 +1,43 @@
-"""按 AUDIO_MODE 选择语音 Provider。"""
+"""按 AUDIO_MODE 与 AUDIO_PROVIDER 选择语音 Provider。"""
 
 from ai_video.audio.providers.base import AudioProvider
-from ai_video.audio.providers.http_adapter import HttpAudioProvider
 from ai_video.audio.providers.mock import MockAudioProvider
-from ai_video.config import get_settings
+from ai_video.audio.providers.qwen_tts import QwenTtsProvider
+from ai_video.config import Settings, get_settings
+
+_QWEN_AUDIO_PROVIDERS = {"qwen", "dashscope"}
+_STUB_PROVIDERS = {"stub", "mock"}
 
 
 def get_audio_provider() -> AudioProvider:
-    """mock 写占位 WAV；real 走可配置 HTTP 适配器。"""
+    """未设 provider 且 AUDIO_MODE=real 走千问；显式 stub/mock 始终写本地 WAV。"""
     settings = get_settings()
-    if settings.audio_mode == "mock":
-        return MockAudioProvider()
-    if settings.audio_mode == "real":
-        return HttpAudioProvider(
-            audio_api_key=settings.audio_api_key,
-            audio_api_base_url=settings.audio_api_base_url,
-            audio_api_model=settings.audio_api_model,
-        )
-    raise RuntimeError(f"不支持的 AUDIO_MODE: {settings.audio_mode}")
+    if settings.audio_mode not in {"mock", "real"}:
+        raise RuntimeError(f"不支持的 AUDIO_MODE: {settings.audio_mode}")
+    if _audio_is_qwen(settings):
+        return _qwen_tts(settings)
+    return MockAudioProvider()
+
+
+def _audio_is_qwen(settings: Settings) -> bool:
+    raw = settings.audio_provider
+    if raw is None or not str(raw).strip():
+        return settings.audio_mode == "real"
+    provider = str(raw).strip().lower()
+    if provider in _QWEN_AUDIO_PROVIDERS:
+        return True
+    if provider in _STUB_PROVIDERS:
+        return False
+    raise RuntimeError(f"AUDIO_PROVIDER={provider} 未接入")
+
+
+def _qwen_tts(settings: Settings) -> QwenTtsProvider:
+    api_key = settings.audio_api_key.strip() or settings.qwen_api_key
+    base_url = settings.audio_api_base_url.strip() or settings.qwen_base_url
+    return QwenTtsProvider(
+        api_key=api_key,
+        base_url=base_url,
+        model=settings.audio_model,
+        voice=settings.audio_voice,
+        sample_rate=settings.audio_sample_rate,
+    )
