@@ -182,7 +182,7 @@ def test_http_adapter_poll_maps_running_status(tmp_path):
 def test_real_tts_skipped_unless_audio_mode_real():
     if os.environ.get("AUDIO_MODE", "mock") != "real":
         pytest.skip(
-            "默认跳过真 TTS。设置 AUDIO_MODE=real 且配置 AUDIO_API_* 后再运行。"
+            "默认跳过旧 HTTP TTS 冒烟。需 AUDIO_MODE=real 且 AUDIO_API_KEY、AUDIO_API_BASE_URL；不证明千问。"
         )
     missing = [
         name

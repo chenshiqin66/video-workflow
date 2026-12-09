@@ -127,7 +127,8 @@ npm run build
 - `AUDIO_MODE=real` 且未设置 `AUDIO_PROVIDER` 时当作 `qwen`。显式 `AUDIO_PROVIDER=stub` 时，即使 `AUDIO_MODE=real` 也不调用千问。
 - `AUDIO_MAX_CONCURRENCY`：同一进程内同时提交的 TTS 上限，默认 `2`，不与 `MEDIA_MAX_CONCURRENCY` 抢槽。
 - 声音幂等键形如 `{run_id}:shot{n}:speech:gen{k}`。
-- 集成测试默认走 mock。`@pytest.mark.audio` 看的是进程环境变量，不是 `.env`。要跑真 TTS：`AUDIO_PROVIDER=qwen`，或 `AUDIO_MODE=real` 且不设 `AUDIO_PROVIDER`，并配置 `QWEN_API_KEY`。应用运行时的 Settings 会读 `.env`。
+- 运行时走千问 TTS：`AUDIO_PROVIDER=qwen`，或 `AUDIO_MODE=real` 且不设 `AUDIO_PROVIDER`，并配置 `QWEN_API_KEY`。应用运行时的 Settings 会读 `.env`。
+- `@pytest.mark.audio` 看的是进程环境变量，不是 `.env`。这条标记仍是**旧 HTTP 适配器**冒烟：需要 `AUDIO_MODE=real` 以及 `AUDIO_API_KEY`、`AUDIO_API_BASE_URL`。它不经过 `get_audio_provider()`，不能证明千问 TTS。千问走运行时开关，默认不打真网。
 
 ## 成片合成
 
