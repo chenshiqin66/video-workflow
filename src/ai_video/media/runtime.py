@@ -4,25 +4,27 @@ from ai_video.config import Settings, get_settings
 from ai_video.media.providers.base import MediaProvider
 from ai_video.media.providers.composite import CompositeMediaProvider
 from ai_video.media.providers.mock import MockMediaProvider
+from ai_video.media.providers.ppio_minimax import PpioMinimaxVideoProvider
 from ai_video.media.providers.qwen_wanx import QwenWanxImageProvider
 
 _QWEN_IMAGE_PROVIDERS = {"qwen", "wanx", "wan", "dashscope"}
 _STUB_PROVIDERS = {"stub", "mock"}
-# ppio / minimax 留到任务 4 才接真视频；在此之前与 stub 一样走占位。
-_PLACEHOLDER_VIDEO_PROVIDERS = {"ppio", "minimax"}
+_PPIO_VIDEO_PROVIDERS = {"ppio", "minimax"}
 
 
 def get_media_provider() -> MediaProvider:
-    """双方 stub 仍返回 Mock；千问图配占位视频时返回 Composite。"""
+    """双方 stub 仍返回 Mock。图或视频任一侧为真供应商时返回 Composite。"""
     settings = get_settings()
     if settings.media_mode not in {"mock", "real"}:
         raise RuntimeError(f"不支持的 MEDIA_MODE: {settings.media_mode}")
     _ensure_known_video_provider(settings)
-    if not _image_is_qwen(settings):
+    image_qwen = _image_is_qwen(settings)
+    video_ppio = _video_is_ppio(settings)
+    if not image_qwen and not video_ppio:
         return MockMediaProvider()
     return CompositeMediaProvider(
-        image=_qwen_image(settings),
-        video=MockMediaProvider(),
+        image=_qwen_image(settings) if image_qwen else MockMediaProvider(),
+        video=_ppio_video(settings) if video_ppio else MockMediaProvider(),
     )
 
 
@@ -38,20 +40,40 @@ def _image_is_qwen(settings: Settings) -> bool:
     raise RuntimeError(f"IMAGE_PROVIDER={provider} 未接入")
 
 
+def _video_is_ppio(settings: Settings) -> bool:
+    provider = (settings.video_provider or "").strip().lower()
+    return provider in _PPIO_VIDEO_PROVIDERS
+
+
 def _ensure_known_video_provider(settings: Settings) -> None:
     provider = (settings.video_provider or "").strip().lower()
-    if provider in _STUB_PROVIDERS or provider == "" or provider in _PLACEHOLDER_VIDEO_PROVIDERS:
+    if provider in _STUB_PROVIDERS or provider == "" or provider in _PPIO_VIDEO_PROVIDERS:
         return
     raise RuntimeError(f"VIDEO_PROVIDER={provider} 未接入")
 
 
 def _qwen_image(settings: Settings) -> QwenWanxImageProvider:
     api_key = settings.image_api_key.strip() or settings.qwen_api_key
-    base_url = settings.image_api_base_url.strip() or settings.qwen_base_url
+    # IMAGE_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能当作千问服务根。
+    base_url = settings.qwen_base_url
     return QwenWanxImageProvider(
         api_key=api_key,
         base_url=base_url,
         model=settings.image_model,
         size=settings.image_size,
         ratio=settings.image_ratio,
+    )
+
+
+def _ppio_video(settings: Settings) -> PpioMinimaxVideoProvider:
+    # VIDEO_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能当作派欧云根。
+    # 本切片不改节点，时长只用 VIDEO_DURATION，不用单镜 duration_seconds。
+    return PpioMinimaxVideoProvider(
+        api_key=settings.video_api_key,
+        base_url=settings.video_base_url,
+        model=settings.video_model,
+        resolution=settings.video_resolution,
+        duration=settings.video_duration,
+        ratio=settings.video_ratio,
+        storage_root=settings.storage_root,
     )

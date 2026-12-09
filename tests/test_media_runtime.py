@@ -210,7 +210,7 @@ def test_unknown_video_provider_raises_not_wired(monkeypatch):
         get_media_provider()
 
 
-def test_ppio_video_stays_placeholder_until_task_4(tmp_path, monkeypatch):
+def test_ppio_empty_key_is_unconfigured_not_playable_stub(tmp_path, monkeypatch):
     monkeypatch.setenv("IMAGE_PROVIDER", "stub")
     monkeypatch.setenv("VIDEO_PROVIDER", "ppio")
     monkeypatch.setenv("MEDIA_MODE", "mock")
@@ -220,12 +220,59 @@ def test_ppio_video_stays_placeholder_until_task_4(tmp_path, monkeypatch):
 
     provider = get_media_provider()
     out = tmp_path / "a.mp4"
-    provider.submit_video(
-        prompt="cat",
-        first_frame_uri="file://x",
-        output_path=out,
-    )
-    assert b"ftyp" in out.read_bytes()[:64]
+    with pytest.raises(RuntimeError, match="未配置"):
+        provider.submit_video(
+            prompt="cat",
+            first_frame_uri="file://x",
+            output_path=out,
+        )
+    assert not out.exists()
+
+
+def test_qwen_image_url_ignores_image_api_base_url(tmp_path, monkeypatch):
+    """IMAGE_API_BASE_URL 是旧 HTTP 适配器的完整 POST 地址，不能覆盖千问根。"""
+    qwen_base = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    monkeypatch.setenv("IMAGE_PROVIDER", "qwen")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("IMAGE_API_BASE_URL", "https://img.test/generate")
+    monkeypatch.setenv("QWEN_BASE_URL", qwen_base)
+    monkeypatch.setenv("IMAGE_API_KEY", "image-key")
+    monkeypatch.setenv("QWEN_API_KEY", "qwen-key")
+    get_settings.cache_clear()
+    from ai_video.media.providers.composite import CompositeMediaProvider
+    from ai_video.media.qwen_urls import qwen_service_root
+    from ai_video.media.runtime import get_media_provider
+
+    generation = "/api/v1/services/aigc/multimodal-generation/generation"
+    image_url = f"{qwen_service_root(qwen_base)}{generation}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            assert str(request.url) == image_url
+            assert "img.test" not in str(request.url)
+            assert request.headers["authorization"] == "Bearer image-key"
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": [{"image": "https://cdn.test/a.png"}]
+                                }
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, content=b"PNGDATA")
+
+    provider = get_media_provider()
+    assert isinstance(provider, CompositeMediaProvider)
+    provider._image._transport = httpx.MockTransport(handler)
+    out = tmp_path / "a.png"
+    provider.submit_image(prompt="一只猫", output_path=out)
+    assert out.read_bytes() == b"PNGDATA"
 
 
 def _adapter(**overrides):
