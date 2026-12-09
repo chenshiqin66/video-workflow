@@ -2112,22 +2112,27 @@ def test_storyboard_over_max_shots_truncates(monkeypatch):
 
 @pytest.mark.media
 def test_real_media_reaches_shots_approved():
-    if os.environ.get("MEDIA_MODE", "mock") != "real":
+    image_provider = os.environ.get("IMAGE_PROVIDER", "").strip().lower()
+    video_provider = os.environ.get("VIDEO_PROVIDER", "stub").strip().lower()
+    media_mode = os.environ.get("MEDIA_MODE", "mock").strip().lower()
+    image_real = image_provider in {"qwen", "wanx", "wan", "dashscope"} or (
+        media_mode == "real" and not image_provider
+    )
+    video_real = video_provider in {"ppio", "minimax"}
+    if not image_real or not video_real:
         pytest.skip(
-            "默认跳过真媒体。设置 MEDIA_MODE=real 且配置 IMAGE_* / VIDEO_* 后再运行。"
+            "默认跳过真媒体。图用 IMAGE_PROVIDER=qwen"
+            "（或 MEDIA_MODE=real 且不设 IMAGE_PROVIDER）并配置 QWEN_API_KEY；"
+            "视频必须 VIDEO_PROVIDER=ppio 并配置 VIDEO_API_KEY。"
+            "MEDIA_MODE=real 不会打开视频。VIDEO_PROVIDER=ppio 会扣费。"
         )
-    missing = [
-        name
-        for name in (
-            "IMAGE_API_KEY",
-            "IMAGE_API_BASE_URL",
-            "VIDEO_API_KEY",
-            "VIDEO_API_BASE_URL",
-        )
-        if not os.environ.get(name)
-    ]
-    if missing:
-        pytest.skip("真媒体缺少配置：" + ", ".join(missing))
+    if not (
+        os.environ.get("QWEN_API_KEY", "").strip()
+        or os.environ.get("IMAGE_API_KEY", "").strip()
+    ):
+        pytest.skip("真图缺少 QWEN_API_KEY 或 IMAGE_API_KEY")
+    if not os.environ.get("VIDEO_API_KEY", "").strip():
+        pytest.skip("真视频缺少 VIDEO_API_KEY")
 
     app = create_app()
     with TestClient(app) as client:

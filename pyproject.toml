@@ -31,7 +31,7 @@ packages = ["src/ai_video"]
 pythonpath = ["src"]
 testpaths = ["tests"]
 markers = [
-  "media: 真媒体 Provider。默认跳过，需 MEDIA_MODE=real 且配置 IMAGE_* / VIDEO_*。",
+  "media: 真媒体 Provider。默认跳过。图需千问（IMAGE_PROVIDER=qwen 或 MEDIA_MODE=real 且不设 IMAGE_PROVIDER，并配置 QWEN_API_KEY）；视频需 VIDEO_PROVIDER=ppio 与 VIDEO_API_KEY，会扣费。MEDIA_MODE=real 不会打开视频。",
   "audio: 真 TTS Provider。默认跳过，需 AUDIO_MODE=real 且配置 AUDIO_API_*。",
   "compose: 真 FFmpeg。默认跳过，需 COMPOSE_MODE=ffmpeg 且本机 FFMPEG_PATH 可用。",
 ]
