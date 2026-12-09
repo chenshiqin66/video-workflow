@@ -82,24 +82,61 @@ def test_get_media_provider_defaults_to_mock(tmp_path, monkeypatch):
     assert provider.poll(provider_task_id=task_id) == "succeeded"
 
 
+def test_qwen_image_provider_requires_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMAGE_PROVIDER", "qwen")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("QWEN_API_KEY", "")
+    monkeypatch.setenv("IMAGE_API_KEY", "")
+    get_settings.cache_clear()
+    from ai_video.media.providers.composite import CompositeMediaProvider
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert isinstance(provider, CompositeMediaProvider)
+    with pytest.raises(RuntimeError, match="QWEN_API_KEY|未配置"):
+        provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
+
+
+def test_video_stub_stays_playable_even_with_video_api_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEDIA_MODE", "mock")
+    monkeypatch.setenv("IMAGE_PROVIDER", "stub")
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
+    monkeypatch.setenv("VIDEO_API_KEY", "secret")
+    get_settings.cache_clear()
+    from ai_video.media.providers.mock import MockMediaProvider
+    from ai_video.media.runtime import get_media_provider
+
+    provider = get_media_provider()
+    assert isinstance(provider, MockMediaProvider)
+    out = tmp_path / "a.mp4"
+    provider.submit_video(
+        prompt="cat",
+        first_frame_uri="file://x",
+        output_path=out,
+    )
+    assert b"ftyp" in out.read_bytes()[:64]
+
+
 def test_real_provider_requires_key(tmp_path, monkeypatch):
     monkeypatch.setenv("MEDIA_MODE", "real")
+    monkeypatch.delenv("IMAGE_PROVIDER", raising=False)
+    monkeypatch.setenv("VIDEO_PROVIDER", "stub")
     monkeypatch.setenv("IMAGE_API_KEY", "")
+    monkeypatch.setenv("QWEN_API_KEY", "")
     monkeypatch.setenv("VIDEO_API_KEY", "")
-    monkeypatch.setenv("IMAGE_API_BASE_URL", "https://img.test/generate")
-    monkeypatch.setenv("VIDEO_API_BASE_URL", "https://vid.test/generate")
     get_settings.cache_clear()
     from ai_video.media.runtime import get_media_provider
 
     provider = get_media_provider()
-    with pytest.raises(RuntimeError, match="IMAGE_API_KEY"):
+    with pytest.raises(RuntimeError, match="QWEN_API_KEY|未配置"):
         provider.submit_image(prompt="cat", output_path=tmp_path / "a.png")
-    with pytest.raises(RuntimeError, match="VIDEO_API_KEY"):
-        provider.submit_video(
-            prompt="cat",
-            first_frame_uri="file://x",
-            output_path=tmp_path / "a.mp4",
-        )
+    out = tmp_path / "a.mp4"
+    provider.submit_video(
+        prompt="cat",
+        first_frame_uri="file://x",
+        output_path=out,
+    )
+    assert b"ftyp" in out.read_bytes()[:64]
 
 
 def _adapter(**overrides):
