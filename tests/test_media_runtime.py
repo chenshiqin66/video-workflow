@@ -22,6 +22,7 @@ def test_mock_provider_writes_image(tmp_path):
     task_id = provider.submit_image(prompt="cat", output_path=out)
     assert out.exists()
     assert out.stat().st_size > 0
+    assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert provider.poll(provider_task_id=task_id) == "succeeded"
 
 
@@ -36,6 +37,7 @@ def test_mock_provider_writes_video_and_poll_always_succeeds(tmp_path):
         output_path=out,
     )
     assert out.exists()
+    assert b"ftyp" in out.read_bytes()[:64]
     assert provider.poll(provider_task_id=task_id) == "succeeded"
     assert provider.poll(provider_task_id="unknown") == "succeeded"
 
