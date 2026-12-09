@@ -130,5 +130,12 @@ class FfmpegComposer:
         )
 
     def _invoke(self, argv: list[str]) -> None:
-        result = self._runner(argv, check=True, capture_output=True, text=True)
+        result = self._runner(
+            argv,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         del result

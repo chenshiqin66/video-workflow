@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -180,35 +181,34 @@ def test_ffmpeg_duration_floor_when_missing_or_non_positive(tmp_path):
         assert float(cmd[t_index + 1]) == 1
 
 
-@pytest.mark.compose
-def test_real_ffmpeg_skipped_unless_compose_mode_ffmpeg(tmp_path):
-    if os.environ.get("COMPOSE_MODE") != "ffmpeg":
-        pytest.skip(
-            "默认跳过真 FFmpeg。设置 COMPOSE_MODE=ffmpeg 且本机 FFMPEG_PATH 可用后再运行。"
-        )
-    from ai_video.compose.ffmpeg import FfmpegComposer
-    from ai_video.compose.runtime import get_composer
-    from ai_video.config import Settings
+def _ffmpeg_executable() -> str | None:
+    raw = os.environ.get("FFMPEG_PATH") or "ffmpeg"
+    candidate = Path(raw)
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which(raw) or shutil.which("ffmpeg")
 
-    settings = Settings(_env_file=None)
-    composer = get_composer()
-    assert isinstance(composer, FfmpegComposer)
+
+@pytest.mark.compose
+def test_real_ffmpeg_compose_writes_ftyp(tmp_path):
+    ffmpeg = _ffmpeg_executable()
+    if ffmpeg is None:
+        pytest.skip("本机未找到 FFmpeg 可执行文件。")
+    from ai_video.compose.ffmpeg import FfmpegComposer
+    from ai_video.media.playable import copy_playable_video
+
     video = tmp_path / "clip.mp4"
-    video.write_bytes(b"not-a-real-mp4")
+    copy_playable_video(video)
     out = tmp_path / "composed.mp4"
-    try:
-        composer.compose(
-            shots=[
-                _shot(
-                    video_uri=str(video),
-                    audio_uri=None,
-                    audio_skipped=True,
-                    duration_seconds=0.1,
-                )
-            ],
-            output_path=out,
-        )
-    except Exception as exc:
-        pytest.skip(f"本机 FFmpeg 无法完成本次合成：{exc}")
-    assert out.exists()
-    assert settings.compose_mode == "ffmpeg"
+    FfmpegComposer(ffmpeg_path=ffmpeg).compose(
+        shots=[
+            _shot(
+                video_uri=str(video),
+                audio_uri=None,
+                audio_skipped=True,
+                duration_seconds=1,
+            )
+        ],
+        output_path=out,
+    )
+    assert b"ftyp" in out.read_bytes()[:64]

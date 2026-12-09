@@ -1,6 +1,8 @@
 import os
+import shutil
 import threading
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -155,6 +157,7 @@ def _assert_media_bundle(client: TestClient, progress: dict) -> None:
         f"/api/v1/assets/{progress['composition_asset_id']}/file"
     )
     assert composition_file.status_code == 200
+    assert b"ftyp" in composition_file.content[:64]
     image_keys = _idempotency_keys(progress, "image")
     video_keys = _idempotency_keys(progress, "video")
     for shot in shots:
@@ -2185,12 +2188,24 @@ def test_real_tts_reaches_shots_approved_with_audio():
             assert audio_asset.json()["media_type"] == "audio"
 
 
+def _ffmpeg_executable() -> str | None:
+    raw = os.environ.get("FFMPEG_PATH") or "ffmpeg"
+    candidate = Path(raw)
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which(raw) or shutil.which("ffmpeg")
+
+
 @pytest.mark.compose
-def test_real_ffmpeg_compose_reaches_composed():
-    if os.environ.get("COMPOSE_MODE") != "ffmpeg":
-        pytest.skip(
-            "默认跳过真 FFmpeg。设置 COMPOSE_MODE=ffmpeg 且本机 FFMPEG_PATH 可用后再运行。"
-        )
+def test_real_ffmpeg_compose_reaches_composed(monkeypatch):
+    ffmpeg = _ffmpeg_executable()
+    if ffmpeg is None:
+        pytest.skip("本机未找到 FFmpeg 可执行文件。")
+    monkeypatch.setenv("COMPOSE_MODE", "ffmpeg")
+    monkeypatch.setenv("FFMPEG_PATH", ffmpeg)
+    from ai_video.config import get_settings
+
+    get_settings.cache_clear()
     app = create_app()
     with TestClient(app) as client:
         project_id = _run_to_shot_review(client, "RealCompose")
@@ -2200,9 +2215,10 @@ def test_real_ffmpeg_compose_reaches_composed():
             approved = _approve_shot(client, project_id, shot["id"])
             assert approved.status_code == 200
         completed = _progress(client, project_id)
-        if completed["status"] != "composed":
-            pytest.skip(
-                "真 FFmpeg 无法用当前媒体输入完成本次合成。"
-                "请确认本机 FFMPEG_PATH 可用；mock 占位视频通常不是合法 mp4。"
-            )
+        assert completed["status"] == "composed"
         _assert_media_bundle(client, completed)
+        asset_id = completed["composition_asset_id"]
+        file_resp = client.get(f"/api/v1/assets/{asset_id}/file")
+        assert file_resp.status_code == 200
+        assert b"ftyp" in file_resp.content[:64]
+    get_settings.cache_clear()
