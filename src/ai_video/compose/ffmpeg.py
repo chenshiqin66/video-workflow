@@ -33,13 +33,11 @@ def _media_path(uri: str) -> str:
 
 def _duration_seconds(shot: dict) -> float:
     value = shot.get("duration_seconds")
-    if value is None:
-        return 0.0
     try:
         seconds = float(value)
     except (TypeError, ValueError):
-        return 0.0
-    return seconds if seconds > 0 else 0.0
+        return 1.0
+    return seconds if seconds > 0 else 1.0
 
 
 def _format_duration(seconds: float) -> str:
@@ -132,5 +130,12 @@ class FfmpegComposer:
         )
 
     def _invoke(self, argv: list[str]) -> None:
-        result = self._runner(argv, check=True, capture_output=True, text=True)
+        result = self._runner(
+            argv,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         del result

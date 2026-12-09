@@ -16,6 +16,7 @@ from ai_video.agents.runtime import run_content_step
 from ai_video.audio.concurrency import get_audio_concurrency_gate
 from ai_video.audio.runtime import get_audio_provider
 from ai_video.config import get_settings
+from ai_video.media.playable import copy_playable_video
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
@@ -467,8 +468,7 @@ class _SliceAWorkflowNodes:
                 / str(project_id)
                 / f"{job_id}.mp4.txt"
             )
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text("mock video placeholder\n", encoding="utf-8")
+            copy_playable_video(output_path)
             mark_job_succeeded(session, job, str(output_path))
             append_event(
                 session,

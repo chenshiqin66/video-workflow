@@ -133,7 +133,7 @@ npm run build
 - 成功：Run / 项目为 `composed`，progress `composition_status=ready`，有 composition Asset；幂等键形如 `{run_id}:compose:gen{k}`。已 `composed` 再 POST compose 或新开 Run 均为 409。
 - 合成失败：保持 `shots_approved`，不降成 `failed` / `partial_failed`；progress `composition_status=failed`；业务失败 HTTP **200** 失败体。generation 递增后可再 POST。
 - `partial_failed`：不成片；POST compose 返回 409。
-- `skipped` 镜按该镜 `duration_seconds` 补等长静音；时长缺失或 ≤0 则该镜音轨长度 0，整片仍可成功。
-- `COMPOSE_MODE=mock`：默认模式。占位 mp4 写到 `STORAGE_ROOT/{project_id}/compose/`，Job 直接成功，不需要本机 FFmpeg。
-- `COMPOSE_MODE=ffmpeg`：调用 `FFMPEG_PATH`（默认 `ffmpeg`）按镜混音再拼接。缺可执行文件会明确失败。
-- 集成测试默认走 mock。带 `@pytest.mark.compose` 的真 FFmpeg 用例看的是**进程环境变量** `COMPOSE_MODE`，不是 `.env` 文件。只改 `.env` 再跑测试仍会跳过；需要在同一进程里把 `COMPOSE_MODE` 设为 `ffmpeg`，并保证本机 `FFMPEG_PATH` 可用，再执行 `pytest tests -q -m compose`。应用运行时的 Settings 会读 `.env`。
+- `skipped` 镜按该镜 `duration_seconds` 补等长静音；时长缺失、非数字或 ≤0 时按 **1 秒** 补静音。
+- `COMPOSE_MODE=mock`：默认模式。把入库的可播短 mp4 复制到 `STORAGE_ROOT/{project_id}/compose/`，不拼接多镜，不需要本机 FFmpeg。镜视频 / 语音同样是合法 png、mp4、wav，工作台预览可以播。
+- `COMPOSE_MODE=ffmpeg`：调用 `FFMPEG_PATH`（默认 `ffmpeg`）按镜混音再拼接。缺可执行文件会明确失败。工作台要看多镜真拼接时在 `.env` 里改这一项。
+- 集成测试默认走 mock。带 `@pytest.mark.compose` 的真 FFmpeg 用例在本机找到 `FFMPEG_PATH` 或 PATH 上的 `ffmpeg` 时就会跑，不必先 export `COMPOSE_MODE`。找不到二进制才 skip。应用运行时的 Settings 仍读 `.env`。
