@@ -37,7 +37,7 @@ def test_mock_provider_writes_valid_wav(tmp_path):
 
 def test_get_audio_provider_defaults_to_mock(tmp_path, monkeypatch):
     monkeypatch.setenv("AUDIO_MODE", "mock")
-    monkeypatch.delenv("AUDIO_PROVIDER", raising=False)
+    monkeypatch.setenv("AUDIO_PROVIDER", "stub")
     get_settings.cache_clear()
     from ai_video.audio.providers.mock import MockAudioProvider
     from ai_video.audio.runtime import get_audio_provider

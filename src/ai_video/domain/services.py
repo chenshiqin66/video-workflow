@@ -62,16 +62,12 @@ FIRST_FRAME_SLOT_TYPE = "first_frame"
 
 ROLE_TO_ARTIFACT_TYPE: dict[str, ArtifactType] = {
     "research": ArtifactType.RESEARCH,
-    "story": ArtifactType.STORY_OUTLINE,
     "script": ArtifactType.SCRIPT,
-    "dialogue": ArtifactType.DIALOGUE,
     "storyboard": ArtifactType.STORYBOARD,
 }
 ROLE_ORDER = [
     "research",
-    "story",
     "script",
-    "dialogue",
     "storyboard",
 ]
 
@@ -443,6 +439,46 @@ def task_id_for(
     generation: int,
 ) -> str:
     return f"{workflow_run_id}:{role}:gen{generation}"
+
+
+def is_voiceover(artifact: Artifact) -> bool:
+    """这份 SCRIPT 成果是不是「口播稿」（kind=voiceover，带 segments）。"""
+    content = artifact.content_json or {}
+    return (
+        artifact.artifact_type == ArtifactType.SCRIPT
+        and artifact.status != ArtifactStatus.SUPERSEDED
+        and (content.get("kind") == "voiceover" or artifact.title == "口播稿")
+        and isinstance(content.get("segments"), list)
+    )
+
+
+def latest_voiceover(session: Session, project_id: uuid.UUID) -> Artifact | None:
+    rows = session.scalars(
+        select(Artifact)
+        .where(
+            Artifact.project_id == project_id,
+            Artifact.artifact_type == ArtifactType.SCRIPT,
+            Artifact.status != ArtifactStatus.SUPERSEDED,
+        )
+        .order_by(Artifact.version_number.desc(), Artifact.created_at.desc())
+    )
+    for item in rows:
+        if is_voiceover(item):
+            return item
+    return None
+
+
+def latest_storyboard(session: Session, project_id: uuid.UUID) -> Artifact | None:
+    return session.scalar(
+        select(Artifact)
+        .where(
+            Artifact.project_id == project_id,
+            Artifact.artifact_type == ArtifactType.STORYBOARD,
+            Artifact.status != ArtifactStatus.SUPERSEDED,
+        )
+        .order_by(Artifact.version_number.desc(), Artifact.created_at.desc())
+        .limit(1)
+    )
 
 
 def supersede_pending_content(

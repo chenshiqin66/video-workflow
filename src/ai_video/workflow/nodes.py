@@ -1,3 +1,4 @@
+import threading
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -10,8 +11,10 @@ from sqlalchemy.orm import Session
 
 from ai_video.agents.mock_runtime import build_content_bundle
 from ai_video.agents.runtime import run_content_step
+from ai_video.agents.storyboard_from_voiceover import generate_storyboard_from_voiceover
 from ai_video.audio.concurrency import get_audio_concurrency_gate
 from ai_video.audio.runtime import get_audio_provider
+from ai_video.workflow.script_progress import touch_script_heartbeat
 from ai_video.config import get_settings
 from ai_video.media.playable import copy_playable_video
 from ai_video.domain.enums import (
@@ -72,9 +75,7 @@ from ai_video.workflow.state import GraphState
 ReviewCommand = Command[
     Literal[
         "research",
-        "story",
-        "script",
-        "dialogue",
+        "voiceover",
         "storyboard",
         "materialize_all_shots",
     ]
@@ -89,9 +90,7 @@ ShotReviewCommand = Command[
 
 CONTENT_ROLES = [
     "research",
-    "story",
     "script",
-    "dialogue",
     "storyboard",
 ]
 ROLE_CONFIG: dict[str, tuple[str, ArtifactType, str, str | None]] = {
@@ -101,38 +100,37 @@ ROLE_CONFIG: dict[str, tuple[str, ArtifactType, str, str | None]] = {
         "内容调研",
         None,
     ),
-    "story": (
-        "story_artifact_id",
-        ArtifactType.STORY_OUTLINE,
-        "故事大纲",
-        "research_artifact_id",
-    ),
     "script": (
         "script_artifact_id",
         ArtifactType.SCRIPT,
-        "结构化剧本",
-        "story_artifact_id",
-    ),
-    "dialogue": (
-        "dialogue_artifact_id",
-        ArtifactType.DIALOGUE,
-        "对白与旁白",
-        "script_artifact_id",
+        "口播稿",
+        "research_artifact_id",
     ),
     "storyboard": (
         "storyboard_artifact_id",
         ArtifactType.STORYBOARD,
-        "分镜脚本",
-        "dialogue_artifact_id",
+        "分镜设计",
+        "script_artifact_id",
     ),
 }
 ROLE_TO_NODE = {
     "research": "research",
-    "story": "story",
-    "script": "script",
-    "dialogue": "dialogue",
+    "script": "voiceover",
     "storyboard": "storyboard",
 }
+
+
+def _supersede_type(session, project_id, artifact_type) -> None:
+    """把同类成果的旧版本置为 superseded，保持单条有效。"""
+    rows = session.scalars(
+        select(Artifact).where(
+            Artifact.project_id == project_id,
+            Artifact.artifact_type == artifact_type,
+            Artifact.status != ArtifactStatus.SUPERSEDED,
+        )
+    )
+    for item in rows:
+        item.status = ArtifactStatus.SUPERSEDED
 
 
 class _SliceAWorkflowNodes:
@@ -545,39 +543,208 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 },
             )
 
-            if role == "storyboard":
-                chain_state = dict(state)
-                chain_state[state_key] = artifact_id
-                mark_content_chain_pending_review(
-                    session,
-                    project_id,
-                    self._content_artifact_ids(chain_state),
-                )
-                set_run_stage(
-                    session,
-                    run,
-                    "await_content_review",
-                    WorkflowRunStatus.AWAITING_REVIEW,
-                )
-                append_event(
-                    session,
-                    project_id=project_id,
-                    workflow_run_id=run_id,
-                    event_type="content_ready",
-                    payload_json={"storyboard_artifact_id": artifact_id},
-                )
 
         return {state_key: artifact_id}
 
     def research(self, state: GraphState) -> dict[str, str]:
-        return self._run_content_node(state, role="research")
+        """资料检索。把进度上报绑到本次 run，页面才能边搜边显。"""
+        from ai_video.workflow.research_progress import (
+            bind_research_notes,
+            reset_research_notes,
+        )
 
-    def story(self, state: GraphState) -> dict[str, str]:
-        return self._run_content_node(state, role="story")
+        project_id, run_id = self._ids(state)
+        token = bind_research_notes(project_id, run_id)
+        try:
+            return self._run_content_node(state, role="research")
+        finally:
+            reset_research_notes(token)
 
-    def script(self, state: GraphState) -> dict[str, str]:
-        self._decide_deferred_purpose(state)
-        return self._run_content_node(state, role="script")
+    def await_research_review(self, state: GraphState) -> Command[str]:
+        """第一个停靠点：资料搜完，等用户勾选要采纳的资料。"""
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            set_run_stage(
+                session, run, "await_research_review",
+                WorkflowRunStatus.AWAITING_REVIEW,
+            )
+        decision = interrupt(
+            {
+                "kind": "research_review",
+                "research_artifact_id": state.get("research_artifact_id"),
+            }
+        )
+        if not isinstance(decision, dict):
+            raise ValueError("资料确认载荷必须是对象")
+        selected = decision.get("selected_sources") or []
+        if not isinstance(selected, list) or not selected:
+            raise ValueError("请至少勾选一条资料")
+        revision_note = decision.get("revision_note")
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            set_run_stage(session, run, "script", WorkflowRunStatus.RUNNING)
+            run.last_error = None
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="research_selected",
+                payload_json={"selected_count": len(selected)},
+            )
+        return Command(
+            goto="voiceover",
+            update={
+                "selected_sources": [dict(item) for item in selected],
+                "revision_note": revision_note,
+            },
+        )
+
+    def voiceover(self, state: GraphState) -> dict[str, str]:
+        """第二段：用勾选资料写口播稿，写完停 await_script_review。"""
+        from ai_video.agents.voiceover import generate_voiceover
+        from ai_video.workflow.script_progress import (
+            bind_script_notes,
+            publish_script_note,
+            publish_script_segment,
+            reset_script_notes,
+        )
+
+        project_id, run_id = self._ids(state)
+        raw_selected = state.get("selected_sources") or []
+        selected = [dict(item) for item in raw_selected]
+        if not selected:
+            raise RuntimeError("没有勾选资料，不能写口播稿")
+        generation = self._generation(state, "script")
+        task_id = task_id_for("script", run_id, generation)
+
+        with self.session_factory() as session, session.begin():
+            project, run = self._load_context(session, project_id, run_id)
+            existing = get_artifact_by_task_id(session, project_id, task_id)
+            if existing is not None:
+                return {"script_artifact_id": str(existing.id)}
+            source_prompt = project.source_prompt or ""
+            set_run_stage(session, run, "script", WorkflowRunStatus.RUNNING)
+            run.last_error = None
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="script_started",
+                payload_json={
+                    "selected_count": len(selected),
+                    "generation": generation,
+                },
+            )
+            research_id = state.get("research_artifact_id")
+
+        token = bind_script_notes(project_id, run_id)
+        stop = threading.Event()
+
+        def beat() -> None:
+            while not stop.wait(5):
+                touch_script_heartbeat(project_id, run_id)
+
+        threading.Thread(target=beat, name="script-heartbeat", daemon=True).start()
+        try:
+            publish_script_note(f"已采用 {len(selected)} 条资料，开始写口播稿")
+            publish_script_note("正在整理资料")
+            voiceover = generate_voiceover(
+                source_prompt=source_prompt,
+                selected_sources=selected,
+                revision_note=state.get("revision_note"),
+            )
+            for segment in voiceover.get("segments") or []:
+                publish_script_note(f"正在写第{segment.get('index')}段")
+                publish_script_segment(project_id, run_id, segment)
+        finally:
+            stop.set()
+            reset_script_notes(token)
+
+        with self.session_factory() as session, session.begin():
+            project, run = self._load_context(session, project_id, run_id)
+            existing = get_artifact_by_task_id(session, project_id, task_id)
+            if existing is not None:
+                return {"script_artifact_id": str(existing.id)}
+            _supersede_type(session, project_id, ArtifactType.SCRIPT)
+            artifact = create_artifact(
+                session,
+                project_id=project_id,
+                artifact_type=ArtifactType.SCRIPT,
+                title="口播稿",
+                content_json=voiceover,
+                schema_version=str(voiceover.get("schema_version") or "1"),
+                status=ArtifactStatus.PENDING_REVIEW,
+                created_by_task_id=task_id,
+            )
+            session.flush()
+            artifact_id = str(artifact.id)
+            set_run_stage(
+                session, run, "await_script_review", WorkflowRunStatus.AWAITING_REVIEW
+            )
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="script_created",
+                payload_json={
+                    "artifact_id": artifact_id,
+                    "research_artifact_id": research_id,
+                    "selected_count": len(selected),
+                    "segment_count": len(voiceover.get("segments") or []),
+                    "generation": generation,
+                },
+            )
+            return {"script_artifact_id": artifact_id}
+
+    def await_script_review(self, state: GraphState) -> Command[str]:
+        """第三个停靠点：口播稿写完，等用户确认后再生成分镜。
+
+        内容审 reject 重做时，同一次 invoke 里再次到达本节点，
+        interrupt 已失效，直接续跑到分镜审。
+        """
+        if state.get("skip_script_review"):
+            return Command(goto="storyboard")
+        project_id, run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            set_run_stage(
+                session, run, "await_script_review",
+                WorkflowRunStatus.AWAITING_REVIEW,
+            )
+        decision = interrupt(
+            {
+                "kind": "script_review",
+                "script_artifact_id": state.get("script_artifact_id"),
+            }
+        )
+        if not isinstance(decision, dict):
+            raise ValueError("口播稿审核载荷必须是对象")
+        decision_type = decision.get("decision")
+        if decision_type not in {"approve", "reject"}:
+            raise ValueError("口播稿审核 decision 必须是 approve 或 reject")
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            if decision_type == "approve":
+                set_run_stage(session, run, "storyboard", WorkflowRunStatus.RUNNING)
+                append_event(
+                    session,
+                    project_id=project_id,
+                    workflow_run_id=run_id,
+                    event_type="script_approved",
+                    payload_json={},
+                )
+        if decision_type == "approve":
+            return Command(goto="storyboard")
+        generations = dict(state.get("content_generations") or {})
+        generations["script"] = generations.get("script", 0) + 1
+        return Command(
+            goto="voiceover",
+            update={
+                "content_generations": generations,
+                "revision_note": decision.get("comment"),
+            },
+        )
 
     def _decide_deferred_purpose(self, state: GraphState) -> None:
         """用户选了「不确定」时，写脚本前根据已检索的材料定目的。"""
@@ -599,11 +766,94 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 research.content_json,
             )
 
-    def dialogue(self, state: GraphState) -> dict[str, str]:
-        return self._run_content_node(state, role="dialogue")
-
     def storyboard(self, state: GraphState) -> dict[str, str]:
-        return self._run_content_node(state, role="storyboard")
+        """第三段：按口播稿段落一段一镜生成分镜，写完停 await_content_review。"""
+        project_id, run_id = self._ids(state)
+        generation = self._generation(state, "storyboard")
+        task_id = task_id_for("storyboard", run_id, generation)
+        raw_script = state.get("script_artifact_id")
+        if not raw_script:
+            raise ValueError("缺少 script_artifact_id")
+
+        with self.session_factory() as session, session.begin():
+            project, run = self._load_context(session, project_id, run_id)
+            existing = get_artifact_by_task_id(session, project_id, task_id)
+            if existing is not None:
+                return {"storyboard_artifact_id": str(existing.id)}
+            voiceover = get_artifact(session, uuid.UUID(str(raw_script)))
+            if (
+                voiceover is None
+                or voiceover.project_id != project_id
+                or voiceover.artifact_type != ArtifactType.SCRIPT
+            ):
+                raise ValueError("口播稿不存在或不属于项目")
+            voiceover_content = dict(voiceover.content_json or {})
+            source_prompt = project.source_prompt or ""
+            set_run_stage(session, run, "storyboard", WorkflowRunStatus.RUNNING)
+            run.last_error = None
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="storyboard_note",
+                payload_json={"text": "已确认口播稿，正在按段落生成分镜"},
+            )
+
+        storyboard = generate_storyboard_from_voiceover(
+            source_prompt=source_prompt,
+            voiceover=voiceover_content,
+            revision_note=state.get("revision_note"),
+        )
+
+        with self.session_factory() as session, session.begin():
+            project, run = self._load_context(session, project_id, run_id)
+            existing = get_artifact_by_task_id(session, project_id, task_id)
+            if existing is not None:
+                return {"storyboard_artifact_id": str(existing.id)}
+            _supersede_type(session, project_id, ArtifactType.STORYBOARD)
+            artifact = create_artifact(
+                session,
+                project_id=project_id,
+                artifact_type=ArtifactType.STORYBOARD,
+                title="分镜设计",
+                content_json=storyboard,
+                schema_version=str(storyboard.get("schema_version") or "1"),
+                status=ArtifactStatus.PENDING_REVIEW,
+                created_by_task_id=task_id,
+            )
+            session.flush()
+            artifact_id = str(artifact.id)
+            chain_ids = [artifact_id]
+            for key in ("research_artifact_id", "script_artifact_id"):
+                raw = state.get(key)
+                if raw:
+                    chain_ids.append(str(raw))
+            mark_content_chain_pending_review(session, project_id, [
+                uuid.UUID(item) for item in chain_ids
+            ])
+            set_run_stage(
+                session, run, "await_content_review", WorkflowRunStatus.AWAITING_REVIEW
+            )
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="storyboard_created",
+                payload_json={
+                    "artifact_id": artifact_id,
+                    "voiceover_artifact_id": raw_script,
+                    "shot_count": len(storyboard.get("shots") or []),
+                    "generation": generation,
+                },
+            )
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="content_ready",
+                payload_json={"storyboard_artifact_id": artifact_id},
+            )
+            return {"storyboard_artifact_id": artifact_id}
 
     def await_content_review(self, state: GraphState) -> ReviewCommand:
         decision = interrupt(
@@ -677,6 +927,11 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                         ],
                     ),
                 )
+                # 重做内容时清掉已物化的镜头，避免旧镜残留让运行被误判为镜头审。
+                for old_shot in session.scalars(
+                    select(Shot).where(Shot.project_id == project_id)
+                ):
+                    session.delete(old_shot)
                 set_run_stage(
                     session,
                     run,
@@ -702,14 +957,13 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         start_index = CONTENT_ROLES.index(redo_from)
         for role in CONTENT_ROLES[start_index:]:
             generations[role] = generations.get(role, 0) + 1
-        return Command(
-            goto=ROLE_TO_NODE[redo_from],
-            update={
-                "content_generations": generations,
-                "revision_note": decision.get("comment"),
-                "redo_from": redo_from,
-            },
-        )
+        update: dict = {
+            "content_generations": generations,
+            "revision_note": decision.get("comment"),
+            "redo_from": redo_from,
+            "skip_script_review": True,
+        }
+        return Command(goto=ROLE_TO_NODE[redo_from], update=update)
 
     def _media_provider(self):
         """同一图实例复用 Provider，避免 mock/real 的进程内任务状态在 submit 与 poll 之间丢失。"""
@@ -1019,21 +1273,23 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         shot: Shot,
     ) -> str | None:
         raw_id = state.get("dialogue_artifact_id")
-        if not raw_id:
-            return None
-        artifact = get_artifact(session, uuid.UUID(raw_id))
-        if (
-            artifact is None
-            or artifact.project_id != project_id
-            or artifact.artifact_type != ArtifactType.DIALOGUE
-            or artifact.status == ArtifactStatus.SUPERSEDED
-        ):
-            return None
-        return resolve_shot_dialogue_text(
-            artifact.content_json,
-            dialogue_ref=shot.dialogue_ref,
-            shot_number=shot.shot_number,
-        )
+        if raw_id:
+            artifact = get_artifact(session, uuid.UUID(raw_id))
+            if (
+                artifact is not None
+                and artifact.project_id == project_id
+                and artifact.artifact_type == ArtifactType.DIALOGUE
+                and artifact.status != ArtifactStatus.SUPERSEDED
+            ):
+                text = resolve_shot_dialogue_text(
+                    artifact.content_json,
+                    dialogue_ref=shot.dialogue_ref,
+                    shot_number=shot.shot_number,
+                )
+                if text:
+                    return text
+        # 统一内容链后没有 dialogue 成果：旁白直接取口播稿对应段落的原文。
+        return self._voiceover_text_for_shot(session, project_id, shot, {})
 
     def _require_shot(
         self,

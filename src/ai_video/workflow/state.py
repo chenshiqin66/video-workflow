@@ -13,6 +13,10 @@ class GraphState(TypedDict):
     content_generations: NotRequired[dict[str, int]]
     revision_note: NotRequired[str | None]
     redo_from: NotRequired[str | None]
+    # 资料检索停靠点勾选的来源，传给 voiceover 节点写口播稿。
+    selected_sources: NotRequired[list[dict]]
+    # 内容审 reject 后重做：同一次 invoke 内不再重复停在口播稿审，直接续跑到分镜审。
+    skip_script_review: NotRequired[bool]
     # 父图只保留物化结果。分支局部字段由镜头子图持有，避免并行 LastValue 冲突。
     shot_ids: NotRequired[list[str]]
     shot_results: NotRequired[Annotated[list[dict[str, str]], operator.add]]

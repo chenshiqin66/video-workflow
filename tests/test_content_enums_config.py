@@ -36,7 +36,7 @@ def test_review_redo_from_rejects_unknown_stage():
 
 @pytest.mark.parametrize(
     "stage",
-    ["research", "story", "script", "dialogue", "storyboard"],
+    ["research", "script", "storyboard"],
 )
 def test_review_redo_from_accepts_allowed_stage(stage):
     review = ReviewCreate(decision="reject", redo_from=stage)

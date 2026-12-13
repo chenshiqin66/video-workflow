@@ -151,9 +151,7 @@ class ReviewCreate(BaseModel):
     def validate_redo_from(self) -> "ReviewCreate":
         allowed_stages = {
             "research",
-            "story",
             "script",
-            "dialogue",
             "storyboard",
         }
         if self.redo_from is not None and self.redo_from not in allowed_stages:

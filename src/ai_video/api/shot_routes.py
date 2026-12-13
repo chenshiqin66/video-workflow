@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from ai_video.api.deps import get_session
 from ai_video.config import get_settings
 from ai_video.db import SessionLocal
-from ai_video.domain.models import LibraryItem, Project, ShotReference
+from ai_video.domain.models import LibraryItem, Project, Shot, ShotReference
 from ai_video.domain.services import resolve_asset_file_path
 
 logger = logging.getLogger(__name__)

@@ -33,13 +33,6 @@ from ai_video.domain.models import (
     WorkflowRun,
 )
 from ai_video.workflow.research_progress import reclaim_stale_run
-from ai_video.workflow.research_run import run_research_only
-from ai_video.workflow.script_run import run_script_from_selection
-from ai_video.workflow.storyboard_run import (
-    latest_storyboard,
-    latest_voiceover,
-    run_storyboard_from_voiceover,
-)
 from ai_video.domain.schemas import (
     ArtifactRead,
     AssetRead,
@@ -74,6 +67,8 @@ from ai_video.domain.services import (
     get_or_create_first_frame_slot,
     get_project,
     get_shot,
+    latest_storyboard,
+    latest_voiceover,
     list_artifacts,
     materialize_all_shots,
     list_shots_for_project,
@@ -267,7 +262,9 @@ def post_run(project_id: uuid.UUID, session: SessionDep, graph: GraphDep):
     "/projects/{project_id}/research",
     status_code=status.HTTP_202_ACCEPTED,
 )
-def post_project_research(project_id: uuid.UUID, session: SessionDep):
+def post_project_research(
+    project_id: uuid.UUID, session: SessionDep, graph: GraphDep
+):
     """只开始资料检索。请求马上返回，页面去检索页等结果。"""
     _project_or_404(session, project_id)
     artifacts = list_artifacts(session, project_id)
@@ -294,12 +291,15 @@ def post_project_research(project_id: uuid.UUID, session: SessionDep):
     except ActiveRunExistsError as exc:
         session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    thread_id = run.thread_id
+    run_id = run.id
     threading.Thread(
-        target=run_research_only,
-        args=(project_id, run.id),
+        target=_invoke_graph_bg,
+        args=(graph, {"project_id": str(project_id), "workflow_run_id": str(run_id)},
+              thread_id, run_id, "research"),
         daemon=True,
     ).start()
-    return {"status": "started", "workflow_run_id": run.id}
+    return {"status": "started", "workflow_run_id": run_id}
 
 
 
@@ -311,6 +311,7 @@ def post_project_script(
     project_id: uuid.UUID,
     payload: ScriptSubmitCreate,
     session: SessionDep,
+    graph: GraphDep,
 ):
     """用勾选资料写口播稿。请求马上返回，页面去口播稿页等结果。"""
     _project_or_404(session, project_id)
@@ -379,27 +380,24 @@ def post_project_script(
         if item.artifact_type == ArtifactType.SCRIPT
         and item.status != ArtifactStatus.SUPERSEDED
     ]
-    generation = len(
-        [
-            item
-            for item in artifacts
-            if item.artifact_type == ArtifactType.SCRIPT
-        ]
+
+    match = _matching_kind_interrupt(graph, run.thread_id, "research_review")
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="资料还在检索，没有可确认的资料",
+        )
+    graph.invoke(
+        Command(
+            resume={
+                match.id: {
+                    "selected_sources": selected,
+                    "revision_note": payload.revision_note,
+                }
+            }
+        ),
+        config=_graph_config(run.thread_id),
     )
-
-    set_run_stage(session, run, "script", WorkflowRunStatus.RUNNING)
-    run.last_error = None
-    session.commit()
-
-    threading.Thread(
-        target=run_script_from_selection,
-        args=(project_id, run.id, selected),
-        kwargs={
-            "revision_note": payload.revision_note,
-            "generation": generation,
-        },
-        daemon=True,
-    ).start()
     return {
         "status": "started" if not existing_scripts else "regenerating",
         "workflow_run_id": run.id,
@@ -413,6 +411,7 @@ def post_project_script(
 def post_project_storyboard(
     project_id: uuid.UUID,
     session: SessionDep,
+    graph: GraphDep,
 ):
     """口播稿确认后，按段落生成分镜。请求马上返回，页面去分镜设计页等结果。"""
     _project_or_404(session, project_id)
@@ -476,35 +475,25 @@ def post_project_storyboard(
             detail="当前不能开始生成分镜",
         )
 
-    generation = len(
-        [
-            item
-            for item in list_artifacts(session, project_id)
-            if item.artifact_type == ArtifactType.STORYBOARD
-        ]
+    match = _matching_kind_interrupt(graph, run.thread_id, "script_review")
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="口播稿还没有写完，不能生成分镜",
+        )
+    graph.invoke(
+        Command(resume={match.id: {"decision": "approve"}}),
+        config=_graph_config(run.thread_id),
     )
-    voiceover_id = voiceover.id
-    set_run_stage(session, run, "storyboard", WorkflowRunStatus.RUNNING)
-    run.last_error = None
-    run.heartbeat_at = datetime.now(timezone.utc)
-    session.commit()
-
-    threading.Thread(
-        target=run_storyboard_from_voiceover,
-        args=(project_id, run.id, voiceover_id),
-        kwargs={"generation": generation},
-        daemon=True,
-    ).start()
     return {"status": "started", "workflow_run_id": run.id}
 
 
 @router.post("/projects/{project_id}/storyboard/confirm")
-def post_confirm_storyboard(project_id: uuid.UUID, session: SessionDep):
-    """确认分镜：审核通过 + 物化镜头 + 建首帧坑位。
-
-    分镜链跑到 await_storyboard_review 后就停住，等这一步。物化出镜头后，
-    「生成镜头」才有镜头可点；首帧坑位建好，生成视频才有图可用。
-    """
+def post_confirm_storyboard(
+    project_id: uuid.UUID, session: SessionDep, graph: GraphDep
+):
+    """确认分镜：恢复图里的内容审核（content_review），随后图自动物化镜头、
+    建首帧坑位、扇出到镜头/声音子图（首帧图与语音自动生成，视频停在闸门等点）。"""
     _project_or_404(session, project_id)
     storyboard = latest_storyboard(session, project_id)
     if storyboard is None:
@@ -513,12 +502,17 @@ def post_confirm_storyboard(project_id: uuid.UUID, session: SessionDep):
             detail="还没有分镜，不能确认",
         )
     run = get_active_run(session, project_id)
-    stage = (run.current_stage or "") if run else ""
-    if (
-        run is None
-        or run.status != WorkflowRunStatus.AWAITING_REVIEW
-        or stage != "await_storyboard_review"
-    ):
+    if run is None:
+        existing = list_shots_for_project(session, project_id)
+        if existing:
+            return {"status": "already", "shot_count": len(existing)}
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目当前没有可恢复的运行",
+        )
+
+    match = _matching_kind_interrupt(graph, run.thread_id, "content_review")
+    if match is None:
         existing = list_shots_for_project(session, project_id)
         if existing:
             return {"status": "already", "shot_count": len(existing)}
@@ -527,47 +521,16 @@ def post_confirm_storyboard(project_id: uuid.UUID, session: SessionDep):
             detail="分镜当前不在待确认状态",
         )
 
-    materialized = materialize_all_shots(
-        session,
-        project_id=project_id,
-        content_json=storyboard.content_json or {},
-        limit=get_settings().max_shots_per_project,
+    graph.invoke(
+        Command(resume={match.id: {"decision": "approve", "comment": None,
+                                   "redo_from": None}}),
+        config=_graph_config(run.thread_id),
     )
-    if materialized.kept_count == 0:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="分镜里没有可物化的镜头",
-        )
-    for shot_id in materialized.shot_ids:
-        get_or_create_first_frame_slot(
-            session, project_id=project_id, shot_id=shot_id
-        )
-
-    storyboard.status = ArtifactStatus.APPROVED
-    create_review(
-        session,
-        project_id=project_id,
-        workflow_run_id=run.id,
-        target_type="artifact",
-        target_id=storyboard.id,
-        decision=ReviewDecisionType.APPROVE,
-        comment=None,
-    )
-    set_run_stage(session, run, "await_shot_review", WorkflowRunStatus.AWAITING_SHOT_REVIEW)
-    append_event(
-        session,
-        project_id=project_id,
-        workflow_run_id=run.id,
-        event_type="storyboard_confirmed",
-        payload_json={
-            "artifact_id": str(storyboard.id),
-            "shot_count": materialized.kept_count,
-        },
-    )
-    session.commit()
+    session.refresh(run)
+    shot_count = len(list_shots_for_project(session, project_id))
     return {
         "status": "confirmed",
-        "shot_count": materialized.kept_count,
+        "shot_count": shot_count,
         "workflow_run_id": str(run.id),
     }
 
@@ -712,6 +675,29 @@ def _pending_interrupts(snapshot) -> tuple:
         if pending:
             return _dedupe_interrupts(pending)
     return _dedupe_interrupts(tuple(getattr(snapshot, "interrupts", ()) or ()))
+
+
+def _matching_kind_interrupt(graph, thread_id: str, kind: str):
+    """按 interrupt 的 kind 找待恢复的那一条（如 research_review / script_review）。"""
+    snapshot = graph.get_state(_graph_config(thread_id), subgraphs=True)
+    for item in _pending_interrupts(snapshot):
+        value = getattr(item, "value", None)
+        if isinstance(value, dict) and value.get("kind") == kind:
+            return item
+    return None
+
+
+def _invoke_graph_bg(graph, initial_state: dict, thread_id: str, run_id, operation: str) -> None:
+    """后台线程：从 START 跑主图。失败时把运行标成 failed，页面能读到原因。"""
+    from ai_video.db import SessionLocal
+
+    try:
+        graph.invoke(initial_state, config=_graph_config(thread_id))
+    except Exception as error:  # noqa: BLE001
+        with SessionLocal() as session, session.begin():
+            run = session.get(WorkflowRun, run_id)
+            if run is not None:
+                mark_run_failed(session, run, error, operation=operation)
 
 
 def _matching_shot_interrupt(graph, thread_id: str, shot_id: uuid.UUID):

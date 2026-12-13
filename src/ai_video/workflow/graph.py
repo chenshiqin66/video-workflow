@@ -274,9 +274,9 @@ def build_graph(
     builder = StateGraph(GraphState)
     builder.add_node("create_or_load_context", nodes.create_or_load_context)
     builder.add_node("research", nodes.research)
-    builder.add_node("story", nodes.story)
-    builder.add_node("script", nodes.script)
-    builder.add_node("dialogue", nodes.dialogue)
+    builder.add_node("await_research_review", nodes.await_research_review)
+    builder.add_node("voiceover", nodes.voiceover)
+    builder.add_node("await_script_review", nodes.await_script_review)
     builder.add_node("storyboard", nodes.storyboard)
     builder.add_node("await_content_review", nodes.await_content_review)
     builder.add_node("materialize_all_shots", nodes.materialize_all_shots)
@@ -288,11 +288,10 @@ def build_graph(
 
     builder.add_edge(START, "create_or_load_context")
     builder.add_edge("create_or_load_context", "research")
-    builder.add_edge("research", "story")
-    builder.add_edge("story", "script")
-    builder.add_edge("script", "dialogue")
-    builder.add_edge("dialogue", "storyboard")
+    builder.add_edge("research", "await_research_review")
+    builder.add_edge("voiceover", "await_script_review")
     builder.add_edge("storyboard", "await_content_review")
+    builder.add_edge("await_content_review", "materialize_all_shots")
     builder.add_conditional_edges(
         "materialize_all_shots",
         route_materialized_shots,

@@ -188,12 +188,12 @@ def test_supersede_artifacts_from_role_only_marks_explicit_current_run_ids(
     )
 
     current_run_ids = [
-        artifacts[role].id for role in ROLE_ORDER[ROLE_ORDER.index("story") :]
+        artifacts[role].id for role in ROLE_ORDER[ROLE_ORDER.index("script") :]
     ]
     supersede_artifacts_from_role(
         session,
         project.id,
-        "story",
+        "script",
         current_run_ids,
     )
 
