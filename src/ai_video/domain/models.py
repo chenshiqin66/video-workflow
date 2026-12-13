@@ -66,6 +66,9 @@ class Project(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
 
 
 class WorkflowRun(Base):
@@ -93,6 +96,9 @@ class WorkflowRun(Base):
         DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class Artifact(Base):
@@ -276,6 +282,96 @@ class Asset(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now
+    )
+
+
+class IntakeSession(Base):
+    """需求对话。用户说出第一句就挂到项目上，没答完的提问也留在这里。"""
+
+    __tablename__ = "intake_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    messages: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    collected: Mapped[dict[str, Any]] = mapped_column(JSON)
+    pending_ask: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    expecting: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="collecting")
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("projects.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class LibraryFolder(Base):
+    """素材库文件夹。内置分类 builtin=True，不可删除。"""
+
+    __tablename__ = "library_folders"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+
+
+class LibraryItem(Base):
+    """用户上传到素材库的图片，文件落在 STORAGE_ROOT/_library/ 下。"""
+
+    __tablename__ = "library_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    folder_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("library_folders.id"), index=True
+    )
+    filename: Mapped[str] = mapped_column(String(255))
+    mime_type: Mapped[str] = mapped_column(String(100))
+    storage_uri: Mapped[str] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+
+
+class ShotReference(Base):
+    """分镜页参考图坑位。每镜每坑位最多一张，文件按 项目/镜号 目录归档。
+
+    slot 是固定坑位标识，将来作为参数送进生视频接口：
+    three_view / first_frame / last_frame / key_frame / prop。
+    """
+
+    __tablename__ = "shot_references"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "shot_number", "slot", name="uq_shot_references_slot"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id"), index=True
+    )
+    shot_number: Mapped[int] = mapped_column(Integer)
+    # 固定坑位：three_view / first_frame / last_frame / key_frame / prop
+    slot: Mapped[str] = mapped_column(String(32))
+    filename: Mapped[str] = mapped_column(String(255))
+    mime_type: Mapped[str] = mapped_column(String(100))
+    storage_uri: Mapped[str] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    # upload=电脑上传；library=从素材库导入
+    source: Mapped[str] = mapped_column(String(16), default="upload")
+    library_item_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
 
 

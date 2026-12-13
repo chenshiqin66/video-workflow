@@ -3,12 +3,14 @@ import json
 import httpx
 import pytest
 
+from ai_video.agents.providers.mock import MockContentLLMProvider
 from ai_video.agents.providers.openai_compatible import OpenAICompatibleProvider
 from ai_video.agents.runtime import run_content_step
 
 
 def test_mock_runtime_returns_valid_story():
     output = run_content_step(
+        provider=MockContentLLMProvider(),
         role="story",
         source_prompt="一只猫的旅行",
         upstream_artifacts=[{"title": "前序创意简报"}],

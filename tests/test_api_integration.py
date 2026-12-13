@@ -26,7 +26,6 @@ from ai_video.media.providers.mock import MockMediaProvider
 
 
 CONTENT_TYPES = {
-    "creative_brief",
     "research",
     "story_outline",
     "script",
@@ -444,9 +443,6 @@ def test_reject_redoes_story_and_downstream_then_approves():
             )
             for artifact_type in CONTENT_TYPES
         }
-        assert current_by_type["creative_brief"]["id"] == (
-            initial_by_type["creative_brief"]["id"]
-        )
         assert current_by_type["research"]["id"] == (
             initial_by_type["research"]["id"]
         )

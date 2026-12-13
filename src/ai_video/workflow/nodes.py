@@ -8,10 +8,7 @@ from langgraph.types import Command, interrupt
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ai_video.agents.mock_runtime import (
-    build_content_bundle,
-    build_creative_brief,
-)
+from ai_video.agents.mock_runtime import build_content_bundle
 from ai_video.agents.runtime import run_content_step
 from ai_video.audio.concurrency import get_audio_concurrency_gate
 from ai_video.audio.runtime import get_audio_provider
@@ -74,7 +71,6 @@ from ai_video.workflow.state import GraphState
 
 ReviewCommand = Command[
     Literal[
-        "understand_brief",
         "research",
         "story",
         "script",
@@ -92,7 +88,6 @@ ShotReviewCommand = Command[
 ]
 
 CONTENT_ROLES = [
-    "brief",
     "research",
     "story",
     "script",
@@ -100,17 +95,11 @@ CONTENT_ROLES = [
     "storyboard",
 ]
 ROLE_CONFIG: dict[str, tuple[str, ArtifactType, str, str | None]] = {
-    "brief": (
-        "brief_artifact_id",
-        ArtifactType.CREATIVE_BRIEF,
-        "创意简报",
-        None,
-    ),
     "research": (
         "research_artifact_id",
         ArtifactType.RESEARCH,
         "内容调研",
-        "brief_artifact_id",
+        None,
     ),
     "story": (
         "story_artifact_id",
@@ -138,7 +127,6 @@ ROLE_CONFIG: dict[str, tuple[str, ArtifactType, str, str | None]] = {
     ),
 }
 ROLE_TO_NODE = {
-    "brief": "understand_brief",
     "research": "research",
     "story": "story",
     "script": "script",
@@ -215,67 +203,6 @@ class _SliceAWorkflowNodes:
         if not state.get("audio_results"):
             updates["audio_results"] = []
         return updates
-
-    def understand_brief(self, state: GraphState) -> dict:
-        project_id, run_id = self._ids(state)
-        task_id = f"{run_id}:understand_brief"
-        with self.session_factory() as session, session.begin():
-            project, run = self._load_context(session, project_id, run_id)
-
-            state_artifact_id = state.get("brief_artifact_id")
-            if state_artifact_id:
-                state_artifact = get_artifact(
-                    session,
-                    uuid.UUID(state_artifact_id),
-                )
-                if (
-                    state_artifact is not None
-                    and state_artifact.project_id == project_id
-                    and state_artifact.artifact_type
-                    == ArtifactType.CREATIVE_BRIEF
-                ):
-                    return {"brief_artifact_id": str(state_artifact.id)}
-
-            existing = session.scalar(
-                select(Artifact)
-                .where(
-                    Artifact.project_id == project_id,
-                    Artifact.artifact_type == ArtifactType.CREATIVE_BRIEF,
-                    Artifact.created_by_task_id == task_id,
-                )
-                .order_by(Artifact.created_at, Artifact.id)
-                .limit(1)
-            )
-            if existing is not None:
-                return {"brief_artifact_id": str(existing.id)}
-
-            set_run_stage(
-                session,
-                run,
-                "understand_brief",
-                WorkflowRunStatus.RUNNING,
-            )
-            brief_content = build_creative_brief(project.source_prompt)
-            artifact = create_artifact(
-                session,
-                project_id=project_id,
-                artifact_type=ArtifactType.CREATIVE_BRIEF,
-                title="创意简报",
-                content_json=brief_content,
-                schema_version=str(brief_content["schema_version"]),
-                status=ArtifactStatus.DRAFT,
-                created_by_task_id=task_id,
-            )
-            session.flush()
-            artifact_id = str(artifact.id)
-            append_event(
-                session,
-                project_id=project_id,
-                workflow_run_id=run_id,
-                event_type="brief_created",
-                payload_json={"artifact_id": artifact_id},
-            )
-        return {"brief_artifact_id": artifact_id}
 
     def produce_content_bundle(self, state: GraphState) -> dict:
         project_id, run_id = self._ids(state)
@@ -573,13 +500,28 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 stage,
                 WorkflowRunStatus.RUNNING,
             )
-            content = run_content_step(
-                role=role,
-                source_prompt=project.source_prompt,
-                upstream_artifacts=upstream_artifacts,
-                project=self._project_context(project),
-                revision_note=state.get("revision_note"),
-            )
+            # 模型或联网搜可能很慢。先提交，放开这条运行记录上的锁，
+            # 进度和心跳才能用另一条连接写进去。
+            source_prompt = project.source_prompt
+            project_context = self._project_context(project)
+
+        content = run_content_step(
+            role=role,
+            source_prompt=source_prompt,
+            upstream_artifacts=upstream_artifacts,
+            project=project_context,
+            revision_note=state.get("revision_note"),
+        )
+
+        with self.session_factory() as session, session.begin():
+            project, run = self._load_context(session, project_id, run_id)
+            existing = get_artifact_by_task_id(session, project_id, task_id)
+            if existing is not None:
+                if existing.artifact_type != artifact_type:
+                    raise ValueError(
+                        f"幂等任务 {task_id} 对应了错误的 Artifact 类型"
+                    )
+                return {state_key: str(existing.id)}
             artifact = create_artifact(
                 session,
                 project_id=project_id,
@@ -627,9 +569,6 @@ class WorkflowNodes(_SliceAWorkflowNodes):
 
         return {state_key: artifact_id}
 
-    def understand_brief(self, state: GraphState) -> dict[str, str]:
-        return self._run_content_node(state, role="brief")
-
     def research(self, state: GraphState) -> dict[str, str]:
         return self._run_content_node(state, role="research")
 
@@ -637,7 +576,28 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         return self._run_content_node(state, role="story")
 
     def script(self, state: GraphState) -> dict[str, str]:
+        self._decide_deferred_purpose(state)
         return self._run_content_node(state, role="script")
+
+    def _decide_deferred_purpose(self, state: GraphState) -> None:
+        """用户选了「不确定」时，写脚本前根据已检索的材料定目的。"""
+        from ai_video.agents.purpose import resolve_script_source_prompt
+
+        project_id, _run_id = self._ids(state)
+        with self.session_factory() as session, session.begin():
+            project = session.get(Project, project_id)
+            if project is None or "待根据参考材料决定" not in (project.source_prompt or ""):
+                return
+            research_id = state.get("research_artifact_id")
+            if not research_id:
+                raise RuntimeError("还没有参考材料，不能定目的")
+            research = get_artifact(session, uuid.UUID(str(research_id)))
+            if research is None or research.project_id != project_id:
+                raise RuntimeError("还没有参考材料，不能定目的")
+            project.source_prompt = resolve_script_source_prompt(
+                project.source_prompt,
+                research.content_json,
+            )
 
     def dialogue(self, state: GraphState) -> dict[str, str]:
         return self._run_content_node(state, role="dialogue")
@@ -848,6 +808,122 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             "visual_description": shot.visual_description,
             "dialogue_ref": shot.dialogue_ref,
         }
+
+    def _storyboard_shot_for_video(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+        shot: Shot,
+    ) -> dict:
+        """组装生视频提示词用的镜头字段。
+
+        shots 表没有运镜、运动、台词列。这些字段存在分镜成果的 shots 里，
+        这里按镜头序号取回来，避免物化镜头时丢掉。
+        """
+        view = self._shot_prompt_view(shot)
+        storyboard: Artifact | None = None
+        raw_id = state.get("storyboard_artifact_id")
+        if raw_id:
+            candidate = get_artifact(session, uuid.UUID(str(raw_id)))
+            if (
+                candidate is not None
+                and candidate.project_id == project_id
+                and candidate.artifact_type == ArtifactType.STORYBOARD
+            ):
+                storyboard = candidate
+        if storyboard is None:
+            storyboard = session.scalar(
+                select(Artifact)
+                .where(
+                    Artifact.project_id == project_id,
+                    Artifact.artifact_type == ArtifactType.STORYBOARD,
+                    Artifact.status != ArtifactStatus.SUPERSEDED,
+                )
+                .order_by(Artifact.version_number.desc(), Artifact.created_at.desc())
+                .limit(1)
+            )
+        if storyboard is None:
+            return view
+        shots = (storyboard.content_json or {}).get("shots")
+        if not isinstance(shots, list):
+            return view
+        match: dict | None = None
+        for offset, item in enumerate(shots, start=1):
+            if not isinstance(item, dict):
+                continue
+            try:
+                number = int(item.get("shot_number"))
+            except (TypeError, ValueError):
+                number = offset
+            if number == shot.shot_number:
+                match = item
+                break
+        if match is None:
+            return view
+        for key in ("camera_movement", "motion", "narration"):
+            value = match.get(key)
+            if value is not None and str(value).strip():
+                view[key] = str(value).strip()
+        if not view.get("narration"):
+            text = self._voiceover_text_for_shot(session, project_id, shot, match)
+            if text:
+                view["narration"] = text
+        if view.get("duration_seconds") is None and match.get("duration_seconds") is not None:
+            view["duration_seconds"] = match.get("duration_seconds")
+        if not view.get("visual_description") and match.get("visual_description"):
+            view["visual_description"] = match.get("visual_description")
+        return view
+
+    @staticmethod
+    def _voiceover_text_for_shot(
+        session: Session,
+        project_id: uuid.UUID,
+        shot: Shot,
+        storyboard_shot: dict,
+    ) -> str | None:
+        """分镜没写台词时，按 voiceover-N 或镜头序号从口播稿段落取旁白原文。"""
+        ref = str(storyboard_shot.get("dialogue_ref") or shot.dialogue_ref or "")
+        index: int | None = None
+        if ref.startswith("voiceover-"):
+            try:
+                index = int(ref.split("-", 1)[1])
+            except ValueError:
+                index = None
+        if index is None and storyboard_shot.get("voiceover_index") is not None:
+            try:
+                index = int(storyboard_shot.get("voiceover_index"))
+            except (TypeError, ValueError):
+                index = None
+        if index is None:
+            index = shot.shot_number
+        rows = session.scalars(
+            select(Artifact)
+            .where(
+                Artifact.project_id == project_id,
+                Artifact.artifact_type == ArtifactType.SCRIPT,
+                Artifact.status != ArtifactStatus.SUPERSEDED,
+            )
+            .order_by(Artifact.version_number.desc(), Artifact.created_at.desc())
+        )
+        for artifact in rows:
+            content = artifact.content_json or {}
+            if content.get("kind") != "voiceover" and artifact.title != "口播稿":
+                continue
+            segments = content.get("segments")
+            if not isinstance(segments, list):
+                continue
+            for offset, segment in enumerate(segments, start=1):
+                if not isinstance(segment, dict):
+                    continue
+                try:
+                    segment_index = int(segment.get("index") or offset)
+                except (TypeError, ValueError):
+                    segment_index = offset
+                if segment_index == index:
+                    text = str(segment.get("text") or "").strip()
+                    return text or None
+        return None
 
     @staticmethod
     def _video_prompt_task_id(
@@ -1450,7 +1526,9 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 project_id,
                 MediaType.IMAGE,
             )
-            storyboard_shot = self._shot_prompt_view(shot)
+            storyboard_shot = self._storyboard_shot_for_video(
+                session, state, project_id, shot
+            )
             content = render_video_prompt(
                 shot={
                     "shot_number": shot.shot_number,
@@ -1487,6 +1565,37 @@ class WorkflowNodes(_SliceAWorkflowNodes):
 
     def await_video_job(self, state: GraphState) -> dict[str, str]:
         return self._await_media_job(state, kind="video")
+
+    def video_trigger(self, state: GraphState) -> ShotReviewCommand:
+        """生视频闸门。VIDEO_TRIGGER=auto 直接放行；manual 停在这里，
+        等用户点「生成镜头」调 trigger-video 才提交（派欧云按次扣费）。"""
+        if not state.get("shot_id"):
+            raise ValueError("缺少 shot_id")
+        project_id, run_id = self._ids(state)
+        if get_settings().video_trigger == "auto":
+            return Command(goto="submit_video_job")
+
+        decision = interrupt(
+            {
+                "kind": "video_trigger",
+                "shot_id": state["shot_id"],
+            }
+        )
+        if not isinstance(decision, dict) or decision.get("decision") != "generate":
+            raise ValueError("视频触发恢复载荷必须是 {decision: generate}")
+
+        with self.session_factory() as session, session.begin():
+            _, run = self._load_context(session, project_id, run_id)
+            shot = self._require_shot(session, state, project_id)
+            self._sync_run_status(session, run, "submit_video_job")
+            append_event(
+                session,
+                project_id=project_id,
+                workflow_run_id=run_id,
+                event_type="video_triggered",
+                payload_json={"shot_id": state["shot_id"]},
+            )
+        return Command(goto="submit_video_job")
 
     def await_shot_review(self, state: GraphState) -> ShotReviewCommand:
         # 只负责 interrupt 与分流。待审状态在 await_video_job 里写入，避免重放时重复提交媒体。

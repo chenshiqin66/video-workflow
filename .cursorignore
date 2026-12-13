@@ -1,0 +1,26 @@
+# 挡住代理、Tab、行内编辑、语义搜索和 @ 引用。
+# .gitignore 只影响索引，代理仍然可以读取其中的文件。
+
+# 密钥。示例文件不含密钥，保留给代理阅读。
+.env
+.env.*
+!.env.example
+
+# 环境与第三方依赖
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+*.egg-info/
+.mypy_cache/
+
+# 缓存与构建产物
+.pytest_cache/
+tests/.tmp-pytest/
+dist/
+*.tsbuildinfo
+
+# 另一份仓库检出。搜进去会把同一份代码读两遍。
+.worktrees/
+worktrees/
+.superpowers/

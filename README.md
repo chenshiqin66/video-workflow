@@ -2,7 +2,7 @@
 
 本切片在内容链之后，把 storyboard 里的镜头放进同一条主图做媒体，并在视觉与声音齐套后合成一条成片。默认最多 `MAX_SHOTS_PER_PROJECT=8` 镜，超出的分镜会被截断。
 
-`creative_brief → research → story_outline → script → dialogue → storyboard`
+`research → story_outline → script → dialogue → storyboard`
 → 内容总审后并行 TTS → 各镜首帧图 → 视频提示词 → 视频 → 按镜审核 → 汇合 → 自动试一次成片。
 
 视觉全部通过、每镜声音为 `ready` 或 `skipped`、且合成成功时，项目与当前 Run 的成功终态是 `composed`。声音未齐则停在 `shots_approved`，稍后 `POST /api/v1/projects/{id}/compose` 补跑。合成失败不降级视觉终态：仍是 `shots_approved`，progress 记 `composition_status=failed`，可再 POST。某一镜媒体失败、其余镜已经结束且没有生成中或待审时，终态是 `partial_failed`，自动路径与 POST 都不能成片。`shots_approved` / `composed` / `partial_failed` 时再 `POST /runs` 都会 409。视觉失败镜走 `POST /api/v1/shots/{shot_id}/retry`。声音失败不改写视觉终态。齐套只读镜头行，不要订阅 `audio_ready` 事件。

@@ -198,9 +198,8 @@ def test_supersede_artifacts_from_role_only_marks_explicit_current_run_ids(
     )
 
     assert older_approved.status == ArtifactStatus.APPROVED
-    assert artifacts["brief"].status == ArtifactStatus.DRAFT
     assert artifacts["research"].status == ArtifactStatus.DRAFT
-    for role in ROLE_ORDER[2:]:
+    for role in ROLE_ORDER[1:]:
         assert artifacts[role].status == ArtifactStatus.SUPERSEDED
     assert already_superseded.status == ArtifactStatus.SUPERSEDED
     assert other_script.status == ArtifactStatus.DRAFT

@@ -81,6 +81,49 @@ def ensure_schema(engine: Engine | None = None) -> None:
         connection.execute(
             text("ALTER TABLE assets ALTER COLUMN media_type TYPE VARCHAR(32)")
         )
+        connection.execute(
+            text(
+                "ALTER TABLE projects ADD COLUMN IF NOT EXISTS "
+                "deleted_at TIMESTAMPTZ"
+            )
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS "
+                "heartbeat_at TIMESTAMPTZ"
+            )
+        )
+        # 参考图坑位化：早期 shot_references 没有 slot 列。
+        connection.execute(
+            text("ALTER TABLE shot_references ADD COLUMN IF NOT EXISTS slot VARCHAR(32)")
+        )
+        connection.execute(
+            text(
+                "ALTER TABLE shot_references ADD COLUMN IF NOT EXISTS "
+                "updated_at TIMESTAMPTZ"
+            )
+        )
+        # 老数据没有 slot，先按 upload 兜底填 first_frame，再加唯一约束。
+        connection.execute(
+            text("UPDATE shot_references SET slot='first_frame' WHERE slot IS NULL")
+        )
+        # 每镜旧数据可能有多张，坑位化后只保留最新一张，其余连同文件由应用层清理。
+        connection.execute(
+            text(
+                "DELETE FROM shot_references a USING shot_references b "
+                "WHERE a.slot = b.slot AND a.project_id = b.project_id "
+                "AND a.shot_number = b.shot_number AND a.id < b.id"
+            )
+        )
+        connection.execute(
+            text("ALTER TABLE shot_references ALTER COLUMN slot SET NOT NULL")
+        )
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_shot_references_slot "
+                "ON shot_references (project_id, shot_number, slot)"
+            )
+        )
 
 
 def get_session() -> Generator[Session, None, None]:

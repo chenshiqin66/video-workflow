@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -24,6 +24,7 @@ from ai_video.domain.models import (
     Artifact,
     Asset,
     GenerationJob,
+    IntakeSession,
     Project,
     ReferenceSlot,
     ReviewDecision,
@@ -60,7 +61,6 @@ TERMINAL_RUN_STATUSES = (
 FIRST_FRAME_SLOT_TYPE = "first_frame"
 
 ROLE_TO_ARTIFACT_TYPE: dict[str, ArtifactType] = {
-    "brief": ArtifactType.CREATIVE_BRIEF,
     "research": ArtifactType.RESEARCH,
     "story": ArtifactType.STORY_OUTLINE,
     "script": ArtifactType.SCRIPT,
@@ -68,7 +68,6 @@ ROLE_TO_ARTIFACT_TYPE: dict[str, ArtifactType] = {
     "storyboard": ArtifactType.STORYBOARD,
 }
 ROLE_ORDER = [
-    "brief",
     "research",
     "story",
     "script",
@@ -128,6 +127,28 @@ def create_project(
     )
     session.add(project)
     return project
+
+
+def delete_project_tree(session: Session, project_id: uuid.UUID) -> list[str] | None:
+    """删掉项目和挂在上面的对话。返回素材路径；项目不存在时返回 None。"""
+    project = session.get(Project, project_id)
+    if project is None:
+        return None
+    uris = list(
+        session.scalars(select(Asset.storage_uri).where(Asset.project_id == project_id)).all()
+    )
+    session.execute(delete(IntakeSession).where(IntakeSession.project_id == project_id))
+    session.execute(delete(WorkflowEvent).where(WorkflowEvent.project_id == project_id))
+    session.execute(delete(ReviewDecision).where(ReviewDecision.project_id == project_id))
+    session.execute(delete(ReferenceSlot).where(ReferenceSlot.project_id == project_id))
+    session.execute(delete(Asset).where(Asset.project_id == project_id))
+    session.execute(delete(GenerationJob).where(GenerationJob.project_id == project_id))
+    session.execute(delete(Shot).where(Shot.project_id == project_id))
+    session.execute(delete(Artifact).where(Artifact.project_id == project_id))
+    session.execute(delete(WorkflowRun).where(WorkflowRun.project_id == project_id))
+    session.delete(project)
+    session.flush()
+    return uris
 
 
 def get_project(session: Session, project_id: uuid.UUID) -> Project | None:
@@ -1353,6 +1374,13 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
     composition_status, composition_asset_id = summarize_composition_status(
         session, project_id, run
     )
+    intake = session.scalar(
+        select(IntakeSession)
+        .where(IntakeSession.project_id == project_id)
+        .order_by(IntakeSession.updated_at.desc(), IntakeSession.id.desc())
+        .limit(1)
+    )
+    collected = dict(intake.collected or {}) if intake is not None else {}
     return ProgressRead(
         project_id=project.id,
         status=project.status,
@@ -1367,4 +1395,5 @@ def build_progress(session: Session, project_id: uuid.UUID) -> ProgressRead:
         audio_status=summarize_audio_status(shots),
         composition_status=composition_status,
         composition_asset_id=composition_asset_id,
+        collected=collected,
     )

@@ -36,11 +36,16 @@ def test_review_redo_from_rejects_unknown_stage():
 
 @pytest.mark.parametrize(
     "stage",
-    ["brief", "research", "story", "script", "dialogue", "storyboard"],
+    ["research", "story", "script", "dialogue", "storyboard"],
 )
 def test_review_redo_from_accepts_allowed_stage(stage):
     review = ReviewCreate(decision="reject", redo_from=stage)
     assert review.redo_from == stage
+
+
+def test_review_redo_from_rejects_brief():
+    with pytest.raises(ValidationError):
+        ReviewCreate(decision="reject", redo_from="brief")
 
 
 def test_settings_content_llm_defaults_to_mock():

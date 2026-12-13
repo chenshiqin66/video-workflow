@@ -3,24 +3,11 @@
 from typing import Any
 
 
-def build_creative_brief(source_prompt: str) -> dict[str, Any]:
-    """根据原始提示词构造创意简报。"""
-    return {
-        "schema_version": "1",
-        "source_prompt": source_prompt,
-        "title": f"创意视频：{source_prompt}",
-        "constraints": {
-            "format": "short_video",
-            "language": "zh-CN",
-        },
-    }
-
-
 def build_content_bundle(
     brief: dict[str, Any],
     revision_note: str | None = None,
 ) -> dict[str, Any]:
-    """根据创意简报构造故事和脚本内容包。"""
+    """根据上游内容构造故事和脚本内容包（骨架期遗留）。"""
     source_prompt = str(brief.get("source_prompt", ""))
     return {
         "schema_version": "1",
@@ -59,22 +46,6 @@ def build_for_role(
         "revision_note": revision_note,
     }
     fixtures: dict[str, dict[str, Any]] = {
-        "brief": {
-            **common,
-            "title": f"创意视频：{source_prompt}",
-            "objective": f"围绕“{source_prompt}”制作清晰、有吸引力的短视频。",
-            "constraints": {
-                "format": "short_video",
-                "target_duration": target_duration,
-                "aspect_ratio": project_context.get("aspect_ratio", "16:9"),
-                "language": project_context.get("language", "zh-CN"),
-                "resolution": project_context.get(
-                    "resolution",
-                    "1920x1080",
-                ),
-                "frame_rate": project_context.get("frame_rate", 30.0),
-            },
-        },
         "research": {
             **common,
             "key_points": [f"{source_prompt}的核心背景", f"{source_prompt}的受众价值"],
@@ -138,17 +109,51 @@ def build_for_role(
                     "duration_seconds": 5.0,
                     "visual_description": f"特写镜头展示{source_prompt}。",
                     "dialogue_ref": "dialogue-1",
+                    "camera_movement": "固定特写，缓慢推进",
+                    "motion": "主体微微抬头，望向镜头",
                 },
                 {
                     "shot_number": 2,
                     "duration_seconds": 7.0,
                     "visual_description": "镜头拉远，主角坚定地走向远方。",
                     "dialogue_ref": "dialogue-2",
+                    "camera_movement": "中景固定，缓缓拉远",
+                    "motion": "主角坚定地向前走",
                 },
             ],
         },
     }
+    if role == "storyboard":
+        segments = _voiceover_segments(upstream)
+        if segments:
+            fixtures["storyboard"]["shots"] = [
+                {
+                    "shot_number": offset,
+                    "duration_seconds": float(segment.get("duration_seconds") or 5),
+                    "visual_description": f"配合第{offset}段旁白的画面：{source_prompt}。",
+                    "dialogue_ref": f"voiceover-{segment.get('index') or offset}",
+                    "camera_movement": "中景固定，缓慢推进人物",
+                    "motion": "画面里的人物随旁白做轻微动作",
+                    "narration": str(segment.get("text") or "").strip(),
+                    "voiceover_index": segment.get("index") or offset,
+                }
+                for offset, segment in enumerate(segments, start=1)
+            ]
     if role not in fixtures:
         raise ValueError(f"unsupported role: {role}")
 
     return fixtures[role]
+
+
+def _voiceover_segments(upstream: dict[str, Any]) -> list[dict[str, Any]]:
+    """上游里如果是口播稿（kind: voiceover），取出它的分段旁白。"""
+    artifacts = upstream.get("artifacts")
+    if not isinstance(artifacts, list):
+        return []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict) or artifact.get("kind") != "voiceover":
+            continue
+        segments = artifact.get("segments")
+        if isinstance(segments, list):
+            return [item for item in segments if isinstance(item, dict)]
+    return []

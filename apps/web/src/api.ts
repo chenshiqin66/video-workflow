@@ -109,6 +109,20 @@ export async function jsonFetch<T>(
   return body as T;
 }
 
+export type ReferenceSlotRead = {
+  id: string;
+  project_id: string;
+  shot_id: string;
+  slot_type: string;
+  required: boolean;
+  status: string;
+  selected_asset_id: string | null;
+};
+
+export function getReferenceSlots(shotId: string): Promise<ReferenceSlotRead[]> {
+  return jsonFetch<ReferenceSlotRead[]>(`/shots/${shotId}/reference-slots`);
+}
+
 export function assetFileUrl(id: string, download = false): string {
   const path = `/api/v1/assets/${id}/file`;
   return download ? `${path}?download=1` : path;

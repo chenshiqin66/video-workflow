@@ -51,7 +51,6 @@ from ai_video.workflow.nodes import WorkflowNodes
 
 
 CONTENT_TYPES = {
-    ArtifactType.CREATIVE_BRIEF,
     ArtifactType.RESEARCH,
     ArtifactType.STORY_OUTLINE,
     ArtifactType.SCRIPT,
@@ -795,13 +794,10 @@ def test_reject_redo_from_story_rebuilds_only_story_and_downstream(
     for artifact in artifacts:
         by_type.setdefault(artifact.artifact_type, []).append(artifact)
 
-    for artifact_type in (
-        ArtifactType.CREATIVE_BRIEF,
-        ArtifactType.RESEARCH,
-    ):
-        assert len(by_type[artifact_type]) == 1
-        assert by_type[artifact_type][0].status == ArtifactStatus.PENDING_REVIEW
-        assert by_type[artifact_type][0].created_by_task_id.endswith(":gen0")
+    assert len(by_type[ArtifactType.RESEARCH]) == 1
+    assert by_type[ArtifactType.RESEARCH][0].status == ArtifactStatus.PENDING_REVIEW
+    assert by_type[ArtifactType.RESEARCH][0].created_by_task_id.endswith(":gen0")
+    assert ArtifactType.CREATIVE_BRIEF not in by_type
 
     for artifact_type in (
         ArtifactType.STORY_OUTLINE,
@@ -852,7 +848,6 @@ def test_content_nodes_reuse_artifacts_on_replay(storage_root):
     }
 
     node_chain: list[Callable[[dict], dict]] = [
-        nodes.understand_brief,
         nodes.research,
         nodes.story,
         nodes.script,
@@ -880,13 +875,12 @@ def test_content_nodes_reuse_artifacts_on_replay(storage_root):
             )
         )
 
-    assert len(artifacts) == 6
-    assert len(created_events) == 6
+    assert len(artifacts) == 5
+    assert len(created_events) == 5
     assert {item.artifact_type for item in artifacts} == CONTENT_TYPES
     assert {
         item.created_by_task_id for item in artifacts
     } == {
-        f"{run_id}:brief:gen0",
         f"{run_id}:research:gen0",
         f"{run_id}:story:gen0",
         f"{run_id}:script:gen0",
@@ -895,7 +889,7 @@ def test_content_nodes_reuse_artifacts_on_replay(storage_root):
     }
 
 
-def test_content_nodes_pass_project_constraints_to_mock_provider(storage_root):
+def test_content_nodes_pass_project_constraints_to_mock_provider(storage_root, monkeypatch):
     project_id, run_id, _ = _create_run(
         target_duration=90,
         aspect_ratio="9:16",
@@ -907,27 +901,38 @@ def test_content_nodes_pass_project_constraints_to_mock_provider(storage_root):
         session_factory=SessionLocal,
         storage_root=storage_root,
     )
+    seen = {}
 
-    result = nodes.understand_brief(
+    def fake_run_content_step(**kwargs):
+        seen["project"] = kwargs.get("project")
+        return {
+            "schema_version": "1",
+            "source_prompt": "一只猫的旅行",
+            "revision_note": None,
+            "key_points": ["a"],
+            "sources": [{"title": "s", "url": "https://example.invalid", "placeholder": True}],
+            "facts": ["f"],
+            "inferences": ["i"],
+        }
+
+    monkeypatch.setattr(
+        "ai_video.workflow.nodes.run_content_step",
+        fake_run_content_step,
+    )
+    nodes.research(
         {
             "project_id": str(project_id),
             "workflow_run_id": str(run_id),
         }
     )
 
-    with SessionLocal() as session:
-        artifact = session.get(
-            Artifact,
-            uuid.UUID(result["brief_artifact_id"]),
-        )
-        assert artifact.content_json["constraints"] == {
-            "format": "short_video",
-            "target_duration": 90,
-            "aspect_ratio": "9:16",
-            "language": "zh-TW",
-            "resolution": "1080x1920",
-            "frame_rate": 24.0,
-        }
+    assert seen["project"] == {
+        "target_duration": 90,
+        "aspect_ratio": "9:16",
+        "language": "zh-TW",
+        "resolution": "1080x1920",
+        "frame_rate": 24.0,
+    }
 
 
 def _asset_for_job(session, job_id):
@@ -1159,7 +1164,6 @@ def test_image_job_idempotent_on_replay(monkeypatch, storage_root):
         "workflow_run_id": str(run_id),
     }
     for node in (
-        nodes.understand_brief,
         nodes.research,
         nodes.story,
         nodes.script,

@@ -1,11 +1,27 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls,
+        init_settings,
+        env_settings,
+        dotenv_settings,
+        file_secret_settings,
+    ):
+        # 进程环境变量优先于 .env：测试与临时覆盖走 env。
+        return (init_settings, env_settings, dotenv_settings, file_secret_settings)
 
     database_url: str = "postgresql+psycopg://ai_video:ai_video@127.0.0.1:5432/ai_video"
     checkpoint_database_url: str = "postgresql://ai_video:ai_video@127.0.0.1:5432/ai_video"
@@ -16,6 +32,11 @@ class Settings(BaseSettings):
     content_llm_api_key: str = ""
     content_llm_base_url: str = "https://api.openai.com/v1"
     content_llm_model: str = "gpt-4o-mini"
+    # 需求对话。real 且有千问或内容模型密钥时走 LangChain ChatOpenAI。
+    intake_llm_mode: Literal["mock", "real"] = "real"
+    text_model: str = "qwen3.8-flash"
+    # 资料检索。qwen 走隔壁项目同一条 Responses API + web_search。测试默认 mock。
+    research_mode: Literal["mock", "qwen"] = "mock"
     media_mode: Literal["mock", "real"] = "mock"
     media_max_concurrency: int = 2
     max_shots_per_project: int = 8
@@ -44,6 +65,9 @@ class Settings(BaseSettings):
     audio_voice: str = "longanlingxin"
     audio_sample_rate: int = 24000
     video_provider: str = "stub"
+    # manual：镜头视频只在用户点「生成镜头」后调接口（默认，控成本）。
+    # auto：内容审通过后自动提交生视频（旧行为，测试用）。
+    video_trigger: Literal["auto", "manual"] = "manual"
     video_base_url: str = "https://api.ppio.com"
     video_model: str = "MiniMax-H3-Lite"
     video_resolution: str = "480P"

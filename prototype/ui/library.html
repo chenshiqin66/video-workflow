@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><link rel="stylesheet" href="shared.css">
+<style>
+.content{flex:1;padding:18px 28px 16px;display:flex;flex-direction:column;gap:10px;min-height:0;overflow:auto}
+.group{display:flex;flex-direction:column;gap:8px}
+.glabel{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600}
+.glabel .del-folder{
+  height:22px;padding:0 8px;border-radius:6px;font-size:12px;
+  background:#3A2430;border:1px solid #6E3A46;color:#F3C1CB;cursor:pointer;font-family:inherit;
+}
+.glabel .del-folder:hover{background:#5A3140}
+.row{display:flex;gap:14px;flex-wrap:wrap}
+.tile{
+  width:168px;height:128px;border-radius:8px;overflow:hidden;position:relative;
+}
+.tile img{width:100%;height:100%;object-fit:cover;display:block}
+.tile.contain img{object-fit:contain}
+.tile .del{
+  position:absolute;right:6px;bottom:6px;width:22px;height:22px;border-radius:50%;
+  border:1px solid rgba(255,255,255,.55);background:rgba(10,14,22,.78);color:#fff;
+  font-size:12px;line-height:1;display:none;align-items:center;justify-content:center;cursor:pointer;
+}
+.tile:hover .del{display:inline-flex}
+.tile .tag{
+  position:absolute;left:6px;top:6px;padding:2px 6px;border-radius:4px;font-size:11px;
+  background:rgba(10,14,22,.66);color:#C5D0E2;border:1px solid rgba(255,255,255,.25);
+}
+.folder-empty{font-size:12px;color:var(--muted,#93A0B8)}
+.modal-mask{
+  position:fixed;inset:0;background:rgba(8,12,20,.6);display:none;
+  align-items:center;justify-content:center;z-index:10;
+}
+.modal-mask.open{display:flex}
+.modal{
+  width:320px;padding:18px;border-radius:12px;
+  background:var(--panel,#1B2130);border:1px solid var(--line-strong,#3A4660);
+  display:flex;flex-direction:column;gap:12px;
+}
+.modal h3{font-size:15px;color:#F4F7FC}
+.modal input{
+  height:34px;padding:0 10px;border-radius:6px;font-size:14px;font-family:inherit;
+  background:var(--inset,#121824);border:1px solid #31405A;color:#E4EAF4;
+}
+.modal .actions{display:flex;justify-content:flex-end;gap:8px}
+.toast{
+  position:fixed;left:50%;bottom:32px;transform:translateX(-50%);
+  padding:8px 16px;border-radius:8px;font-size:13px;z-index:11;
+  background:#2C3548;border:1px solid var(--line-strong,#3A4660);color:#D5DDEC;
+  opacity:0;pointer-events:none;transition:opacity .2s;
+}
+.toast.show{opacity:1}
+.load-error{padding:24px;font-size:14px;color:#F3C1CB}
+</style></head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="back" href="index.html">视频工作台</a>
+    <div class="title">素材库</div>
+  </header>
+  <div class="subbar folder-sub">
+    <div class="folder-line">素材库：<button class="add" type="button" id="new-folder">+文件夹</button></div>
+  </div>
+  <main class="content" id="groups"></main>
+</div>
+
+<input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+
+<div class="modal-mask" id="folder-mask">
+  <div class="modal">
+    <h3>新建文件夹</h3>
+    <input id="folder-name" maxlength="24" placeholder="文件夹名称">
+    <div class="actions">
+      <button class="add" type="button" id="folder-cancel">取消</button>
+      <button class="add" type="button" id="folder-ok">创建</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="project-nav.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // 内置分类在没有真实素材时展示的示例图（仅原型演示，不参与删除）。
+  var SAMPLES = {
+    "三视图": [
+      { src: "assets/tv_front.jpg", contain: true },
+      { src: "assets/tv_side.jpg", contain: true },
+      { src: "assets/tv_back.jpg", contain: true },
+      { src: "assets/santu.jpg" }
+    ],
+    "环境": [
+      { src: "assets/env1.jpg" },
+      { src: "assets/shot2.jpg" },
+      { src: "assets/env2.jpg" }
+    ],
+    "物品": [
+      { src: "assets/boat.jpg" },
+      { src: "assets/hat.jpg" },
+      { src: "assets/scroll.jpg" },
+      { src: "assets/robe.jpg" }
+    ],
+    "自定义文件夹": [
+      { src: "assets/study.jpg" },
+      { src: "assets/shot4.jpg" },
+      { src: "assets/shot5.jpg" },
+      { src: "assets/shot6.jpg" },
+      { src: "assets/shot3.jpg" }
+    ]
+  };
+
+  var content = document.getElementById("groups");
+  var fileInput = document.getElementById("file-input");
+  var mask = document.getElementById("folder-mask");
+  var nameInput = document.getElementById("folder-name");
+  var toastBox = document.getElementById("toast");
+  var uploadTargetId = null;
+  var folders = [];
+
+  function toast(text) {
+    toastBox.textContent = text;
+    toastBox.classList.add("show");
+    window.setTimeout(function () { toastBox.classList.remove("show"); }, 2400);
+  }
+
+  function api(path, options) {
+    return fetch(path, options).then(function (response) {
+      if (response.status === 204) return null;
+      if (!response.ok) {
+        return response.json().catch(function () { return {}; }).then(function (body) {
+          var detail = body && body.detail;
+          if (typeof detail !== "string") detail = JSON.stringify(detail || "");
+          var error = new Error(detail || ("请求失败 " + response.status));
+          error.status = response.status;
+          throw error;
+        });
+      }
+      return response.json();
+    });
+  }
+
+  function render() {
+    content.textContent = "";
+    folders.forEach(function (folder) {
+      var section = document.createElement("section");
+      section.className = "group";
+
+      var label = document.createElement("div");
+      label.className = "glabel";
+      label.appendChild(document.createTextNode(folder.name + "："));
+
+      var plus = document.createElement("button");
+      plus.className = "add";
+      plus.type = "button";
+      plus.textContent = "+";
+      plus.title = "上传图片到「" + folder.name + "」";
+      plus.addEventListener("click", function () {
+        uploadTargetId = folder.id;
+        fileInput.click();
+      });
+      label.appendChild(plus);
+
+      if (!folder.builtin) {
+        var delFolder = document.createElement("button");
+        delFolder.className = "del-folder";
+        delFolder.type = "button";
+        delFolder.textContent = "删除文件夹";
+        delFolder.addEventListener("click", function () {
+          api("/api/v1/library/folders/" + folder.id, { method: "DELETE" })
+            .then(load)
+            .catch(function (err) { toast(err.message); });
+        });
+        label.appendChild(delFolder);
+      }
+      section.appendChild(label);
+
+      var row = document.createElement("div");
+      row.className = "row";
+      var samples = !folder.items.length ? SAMPLES[folder.name] : null;
+      if (samples) {
+        samples.forEach(function (sample) {
+          var tile = document.createElement("div");
+          tile.className = "tile" + (sample.contain ? " contain" : "");
+          var img = document.createElement("img");
+          img.src = sample.src;
+          img.alt = "";
+          tile.appendChild(img);
+          var tag = document.createElement("span");
+          tag.className = "tag";
+          tag.textContent = "示例";
+          tile.appendChild(tag);
+          row.appendChild(tile);
+        });
+      } else if (!folder.items.length) {
+        var empty = document.createElement("span");
+        empty.className = "folder-empty";
+        empty.textContent = "还没有素材，点「+」上传";
+        row.appendChild(empty);
+      }
+      folder.items.forEach(function (item) {
+        var tile = document.createElement("div");
+        tile.className = "tile";
+        var img = document.createElement("img");
+        img.src = item.file_url;
+        img.alt = item.filename;
+        tile.appendChild(img);
+        var del = document.createElement("button");
+        del.className = "del";
+        del.type = "button";
+        del.textContent = "×";
+        del.title = "删除该素材";
+        del.addEventListener("click", function () {
+          api("/api/v1/library/items/" + item.id, { method: "DELETE" })
+            .then(load)
+            .catch(function (err) { toast(err.message); });
+        });
+        tile.appendChild(del);
+        row.appendChild(tile);
+      });
+      section.appendChild(row);
+      content.appendChild(section);
+    });
+  }
+
+  function load() {
+    return api("/api/v1/library").then(function (data) {
+      folders = data;
+      render();
+    }).catch(function (err) {
+      content.textContent = "";
+      var note = document.createElement("p");
+      note.className = "load-error";
+      note.textContent = "素材库接口不可用：" + err.message + "（serve.js 需把 /api 代理到后端，且后端已启动）";
+      content.appendChild(note);
+    });
+  }
+
+  fileInput.addEventListener("change", function () {
+    var files = Array.prototype.slice.call(fileInput.files || []);
+    fileInput.value = "";
+    if (!files.length || !uploadTargetId) return;
+    var form = new FormData();
+    files.forEach(function (file) { form.append("files", file); });
+    api("/api/v1/library/folders/" + uploadTargetId + "/items", {
+      method: "POST",
+      body: form
+    }).then(load).then(function () {
+      toast("已上传 " + files.length + " 张到素材库");
+    }).catch(function (err) {
+      toast("上传失败：" + err.message);
+    });
+  });
+
+  document.getElementById("new-folder").addEventListener("click", function () {
+    nameInput.value = "";
+    mask.classList.add("open");
+    nameInput.focus();
+  });
+  document.getElementById("folder-cancel").addEventListener("click", function () {
+    mask.classList.remove("open");
+  });
+  mask.addEventListener("click", function (event) {
+    if (event.target === mask) mask.classList.remove("open");
+  });
+  nameInput.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") createFolder();
+  });
+  document.getElementById("folder-ok").addEventListener("click", createFolder);
+
+  function createFolder() {
+    var name = nameInput.value.trim();
+    if (!name) { nameInput.focus(); return; }
+    api("/api/v1/library/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name })
+    }).then(function () {
+      mask.classList.remove("open");
+      return load();
+    }).then(function () {
+      toast("已创建文件夹「" + name + "」");
+    }).catch(function (err) {
+      toast(err.status === 409 ? "已有同名文件夹" : err.message);
+    });
+  }
+
+  load();
+})();
+</script>
+</body></html>

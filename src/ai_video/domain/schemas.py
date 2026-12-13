@@ -55,6 +55,7 @@ class WorkflowRunRead(OrmSchema):
     started_at: datetime
     finished_at: datetime | None
     last_error: str | None
+    heartbeat_at: datetime | None = None
 
 
 class ArtifactRead(OrmSchema):
@@ -124,7 +125,22 @@ class ProgressRead(BaseModel):
     audio_status: str = "pending"
     composition_status: str = "idle"
     composition_asset_id: uuid.UUID | None = None
+    collected: dict[str, Any] = Field(default_factory=dict)
 
+
+
+class ScriptSourceItem(BaseModel):
+    index: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=200)
+    snippet: str = ""
+    url: str = ""
+
+
+class ScriptSubmitCreate(BaseModel):
+    """资料检索页提交勾选资料，开始写口播稿。"""
+
+    selected_sources: list[ScriptSourceItem] = Field(default_factory=list)
+    revision_note: str | None = None
 
 class ReviewCreate(BaseModel):
     decision: ReviewDecisionType
@@ -134,7 +150,6 @@ class ReviewCreate(BaseModel):
     @model_validator(mode="after")
     def validate_redo_from(self) -> "ReviewCreate":
         allowed_stages = {
-            "brief",
             "research",
             "story",
             "script",

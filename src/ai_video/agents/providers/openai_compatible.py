@@ -62,6 +62,46 @@ class OpenAICompatibleProvider:
         assert last_error is not None
         raise last_error
 
+    def complete(
+        self,
+        *,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+    ) -> dict:
+        """带工具的一轮对话。返回模型的 message 对象。"""
+        body: dict = {"model": self._model, "messages": messages, "temperature": 0.4}
+        if tools:
+            body["tools"] = tools
+        last_error: httpx.TimeoutException | httpx.HTTPStatusError | None = None
+        for attempt in range(2):
+            try:
+                with httpx.Client(
+                    transport=self._transport,
+                    timeout=self._timeout,
+                ) as client:
+                    response = client.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        json=body,
+                    )
+                    response.raise_for_status()
+                message = response.json()["choices"][0]["message"]
+                if not isinstance(message, dict):
+                    raise TypeError("模型 message 必须是对象")
+                return message
+            except httpx.TimeoutException as exc:
+                last_error = exc
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500:
+                    raise
+                last_error = exc
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("模型没有返回可用的 message") from exc
+            if attempt == 0 and last_error is not None:
+                time.sleep(self._retry_backoff)
+        assert last_error is not None
+        raise last_error
+
     def generate_json(
         self,
         *,

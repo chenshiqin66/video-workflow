@@ -1,0 +1,213 @@
+:root{
+  --bg:#F4F6F9;
+  --surface:#FFFFFF;
+  --surface-2:#F7F9FC;
+  --header:#F3F5F8;
+  --border:#E3E7ED;
+  --border-strong:#D3D9E2;
+  --text-1:#111827;
+  --text-2:#374151;
+  --text-3:#6B7280;
+  --primary:#2563EB;
+  --primary-soft:#EFF4FF;
+  --danger:#E11D48;
+  --r-sm:6px; --r-md:8px; --r-lg:12px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{height:100%}
+body{width:100%;height:100%;overflow:auto}
+body{
+  font-family:"Noto Sans CJK SC","Noto Sans SC","Source Han Sans SC",sans-serif;
+  background:var(--bg);color:var(--text-1);
+  -webkit-font-smoothing:antialiased;
+}
+.app{width:100%;min-width:1180px;height:100%;min-height:900px;display:flex;flex-direction:column;background:var(--surface)}
+.topbar{
+  height:64px;flex:none;display:flex;align-items:center;justify-content:center;
+  background:var(--header);border-bottom:1px solid var(--border);position:relative;
+}
+.topbar .title{font-size:18px;font-weight:600;letter-spacing:.2px}
+.topbar .back{
+  position:absolute;left:20px;top:50%;transform:translateY(-50%);
+  height:36px;padding:0 14px;border:1px solid var(--border-strong);border-radius:var(--r-sm);
+  background:#fff;color:var(--text-2);font-size:14px;display:inline-flex;align-items:center;gap:6px;
+}
+.subbar{
+  height:64px;flex:none;display:flex;align-items:center;justify-content:flex-end;
+  padding:0 24px;background:#fff;border-bottom:1px solid var(--border);
+}
+.ghost{
+  height:36px;padding:0 16px;border:1px solid var(--border-strong);border-radius:var(--r-sm);
+  background:#fff;color:var(--text-1);font-size:14px;display:inline-flex;align-items:center;gap:6px;
+}
+.btn{
+  height:44px;padding:0 28px;border:none;border-radius:var(--r-md);
+  background:var(--primary);color:#fff;font-size:16px;font-weight:600;
+  font-family:inherit;display:inline-flex;align-items:center;justify-content:center;
+  box-shadow:0 1px 2px rgba(37,99,235,.28),0 6px 16px rgba(37,99,235,.18);
+}
+.steps{display:flex;align-items:center;gap:12px;padding:0 24px;height:72px;flex:none;border-bottom:1px solid var(--border);background:#fff}
+.step{
+  height:40px;padding:0 18px;border:1px solid var(--border-strong);border-radius:var(--r-sm);
+  background:#fff;color:var(--text-2);font-size:15px;display:inline-flex;align-items:center;gap:8px;
+}
+.step.current{border-color:var(--primary);color:var(--primary);background:var(--primary-soft);font-weight:600}
+.thumb-ico{width:16px;height:16px;display:inline-block}
+a.ghost,a.back,a.btn,a.step,a.card,a.add{text-decoration:none;cursor:pointer}
+/* 工作台「+项目」和素材库「+文件夹」、分类旁的「+」是同一颗按钮，只在这里改 */
+.folder-line{
+  display:flex;align-items:center;gap:10px;
+  font-size:16px;font-weight:600;color:#F4F7FC;
+}
+.add{
+  height:28px;padding:0 10px;border:1px solid var(--line-strong,#3A4660);border-radius:6px;
+  background:#232B3D;color:#D5DDEC;
+  font-size:13px;font-weight:400;line-height:1;font-family:inherit;
+  display:inline-flex;align-items:center;cursor:pointer;
+}
+
+/* 工作台、素材库、回收站、项目页共用的深色外壳。页面里不要再抄一遍。 */
+:root{
+  --bg:#121722;
+  --panel:#1B2130;
+  --inset:#121824;
+  --line:#2C3548;
+  --line-strong:#3A4660;
+  --text:#E7EDF7;
+  --muted:#93A0B8;
+  --blue:#447AF8;
+  --purple:#6B54E6;
+}
+html,body{background:var(--bg);color:var(--text)}
+.app{background:var(--bg);padding:10px;gap:0}
+.topbar{
+  height:56px;
+  margin-bottom:10px;
+  background:#181E2C;
+  border:1px solid var(--line);
+  border-radius:12px;
+}
+.topbar .title{color:#F4F7FC}
+.topbar .back{
+  background:#222A3C;border:1px solid var(--line-strong);color:#D5DDEC;
+}
+.subbar{
+  height:56px;gap:10px;
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-bottom:1px solid var(--line);
+  border-radius:12px 12px 0 0;
+}
+.subbar.spread{justify-content:space-between}
+.subbar.folder-sub{justify-content:flex-start;padding-left:28px}
+.sub-actions{display:flex;align-items:center;gap:10px}
+.ghost{
+  background:#232B3D;
+  border:1px solid var(--line-strong);
+  color:#D5DDEC;
+}
+.ghost.current{
+  border-color:var(--blue);
+  color:#9DB8FF;
+  background:rgba(68,122,248,.16);
+}
+.content,.body{
+  background:var(--panel);
+  color:var(--text);
+  border:1px solid var(--line);
+  border-radius:12px;
+}
+.subbar + .content,
+.steps ~ .body{
+  border-top:none;
+  border-radius:0 0 12px 12px;
+}
+.steps{
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-bottom:1px solid var(--line);
+  border-radius:12px 12px 0 0;
+  height:52px;
+  gap:10px;
+}
+.step{
+  height:34px;
+  padding:0 14px;
+  font-size:14px;
+  background:#232B3D;
+  border:1px solid var(--line-strong);
+  color:#C5D0E2;
+}
+.step.current{
+  border-color:var(--blue);
+  color:#9DB8FF;
+  background:rgba(68,122,248,.16);
+}
+.btn{
+  background:var(--blue);
+  box-shadow:0 6px 18px rgba(68,122,248,.28);
+}
+.sec,.folder-line,.lead,.h,.seg-title,.hint,.glabel{color:#F4F7FC}
+.card{
+  background:#151B28;
+  border:1px solid var(--line-strong);
+  box-shadow:none;
+}
+.remove{
+  border:1px solid #6E3A46;background:#3A2430;color:#F3C1CB;
+}
+.remove:hover{background:#5A3140}
+.restore{
+  border:1px solid #3A4660;background:#232B3D;color:#D5DDEC;
+}
+.restore:hover{background:#2C3548}
+.meta h3{color:#F4F7FC}
+.meta .sub,.empty{color:#93A0B8}
+.cover.plain{
+  display:flex;align-items:flex-end;padding:16px;
+  background:#1A2333;color:#9DB8FF;font-size:15px;font-weight:600;
+}
+.new{
+  background:#151B28;
+  border-style:dashed;
+  border-color:#3A4660;
+}
+.plus{
+  background:rgba(68,122,248,.16);
+  color:#8FB0FF;
+}
+.new span{color:#E7EDF7}
+.tile{
+  border:1px solid #3A4660;
+  background:#10151F;
+  box-shadow:none;
+}
+.tile.contain img{background:#1A2030}
+.box{
+  background:var(--inset);
+  border:1px solid #31405A;
+  box-shadow:none;
+}
+.typed{color:#E4EAF4}
+.scroll{background:#2A3348}
+.scroll::after{background:#4A5874}
+.item{
+  background:#151B28;
+  border-color:#31405A;
+}
+.item h3{color:#F4F7FC}
+.item p{color:#C5D0E2}
+.item .src{color:#8E9BB3}
+.item .src a{color:#9DB8FF;cursor:pointer}
+.item .src a:hover{text-decoration:underline}
+.cb{
+  background:#121824;
+  border-color:#5C6B86;
+}
+.cb.on{background:var(--blue);border-color:var(--blue)}
+.ta{
+  background:var(--inset);
+  border-color:#31405A;
+  color:#E4EAF4;
+}
+.cite{color:#93A0B8}

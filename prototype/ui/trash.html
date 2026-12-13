@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><link rel="stylesheet" href="shared.css">
+<style>
+.content{flex:1;padding:28px 32px}
+.sec{font-size:16px;font-weight:600;margin-bottom:18px}
+.empty{font-size:15px;line-height:24px}
+.empty[hidden]{display:none}
+.cards{display:flex;gap:24px;flex-wrap:wrap}
+.card{
+  position:relative;
+  width:360px;height:280px;border-radius:12px;
+  overflow:hidden;display:flex;flex-direction:column;
+}
+.card-open{
+  display:flex;flex-direction:column;flex:1;min-height:0;height:100%;
+  color:inherit;text-decoration:none;
+}
+.actions{
+  position:absolute;top:12px;right:12px;z-index:2;
+  display:flex;gap:8px;
+  opacity:0;pointer-events:none;
+}
+.card:hover .actions,
+.card:focus-within .actions{opacity:1;pointer-events:auto}
+.actions button{
+  height:32px;padding:0 12px;border-radius:8px;font-size:13px;cursor:pointer;
+  font-family:inherit;
+}
+.cover{height:176px;position:relative;background:#dbe3ec}
+.dur{
+  position:absolute;right:10px;bottom:10px;height:24px;padding:0 8px;border-radius:6px;
+  background:rgba(8,12,20,.72);color:#fff;font-size:13px;display:flex;align-items:center;
+}
+.meta{flex:1;padding:14px 16px;display:flex;flex-direction:column;justify-content:center}
+.meta h3{
+  font-size:18px;font-weight:600;line-height:26px;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.meta .sub{
+  margin-top:6px;font-size:13px;line-height:20px;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <a class="back" href="index.html">视频工作台</a>
+    <div class="title">回收站</div>
+  </header>
+  <div class="subbar">
+    <a class="ghost" href="library.html">素材库</a>
+    <a class="ghost current" href="trash.html">回收站</a>
+  </div>
+  <main class="content">
+    <div class="sec">回收站：</div>
+    <p class="empty" id="empty" hidden>还没有被删掉的项目。</p>
+    <div class="cards" id="project-cards"></div>
+  </main>
+</div>
+<script>
+(function () {
+  var cards = document.getElementById("project-cards");
+  var empty = document.getElementById("empty");
+
+  // 封面文字：节点（状态）。节点用 需求 / 资料搜索 / 口播稿 / 分镜设计。
+  var RESEARCH_STAGES = ["create_or_load_context", "understand_brief", "research"];
+  var SCRIPT_STAGES = ["story", "script", "dialogue"];
+  var REVIEW_STAGES = ["await_content_review", "await_shot_review"];
+  var APPROVED_STAGES = ["content_approved", "shot_approved", "shots_approved", "ready_for_compose"];
+  var FAILED = ["failed", "partial_failed", "compose_failed"];
+
+  function nodeOfStage(stage) {
+    if (!stage) return "资料搜索";
+    if (RESEARCH_STAGES.indexOf(stage) >= 0 || stage === "await_research_review") return "资料搜索";
+    if (SCRIPT_STAGES.indexOf(stage) >= 0 || stage === "await_script_review") return "口播稿";
+    return "分镜设计";
+  }
+
+  function statusText(item) {
+    var stage = item.current_stage || "";
+    var st = item.status || "";
+    var runSt = item.run_status || "";
+    var failed = FAILED.indexOf(st) >= 0 || FAILED.indexOf(runSt) >= 0 || FAILED.indexOf(stage) >= 0;
+
+    // 还没有工作流：看需求对话。
+    if (!stage) {
+      if (failed) return "需求（失败）";
+      if (item.pending) return "需求（待答）";
+      if (item.intake_status !== "ready") return "需求（沟通中）";
+      if (st === "composed" || runSt === "composed") return "分镜设计（已合成）";
+      return "资料搜索（检索中）";
+    }
+
+    var node = nodeOfStage(stage);
+    if (failed) return node + "（失败）";
+    if (stage === "composed" || st === "composed" || runSt === "composed") return "分镜设计（已合成）";
+    if (APPROVED_STAGES.indexOf(stage) >= 0 || APPROVED_STAGES.indexOf(st) >= 0 || APPROVED_STAGES.indexOf(runSt) >= 0) {
+      return "分镜设计（待合成）";
+    }
+    if (stage === "await_research_review") return "资料搜索（待选）";
+    if (stage === "await_script_review") return "口播稿（待审）";
+    if (REVIEW_STAGES.indexOf(stage) >= 0 || st === "awaiting_shot_review" || runSt === "awaiting_shot_review") {
+      return "分镜设计（待审）";
+    }
+    if (RESEARCH_STAGES.indexOf(stage) >= 0) return "资料搜索（检索中）";
+    if (SCRIPT_STAGES.indexOf(stage) >= 0) return "口播稿（生成中）";
+    // 其余有工作流的阶段都属于分镜 / 镜头生成。
+    if (st === "awaiting_review" || runSt === "awaiting_review") return node + "（待审）";
+    return node + "（生成中）";
+  }
+
+  function showEmpty() {
+    empty.hidden = cards.children.length > 0;
+  }
+
+  function addCard(item) {
+    var card = document.createElement("div");
+    card.className = "card";
+    var open = document.createElement("a");
+    open.className = "card-open";
+    open.href = "project.html?id=" + encodeURIComponent(item.intake_id);
+    var cover = document.createElement("div");
+    cover.className = "cover plain";
+    cover.textContent = statusText(item);
+    if (item.duration_seconds) {
+      var dur = document.createElement("div");
+      dur.className = "dur";
+      dur.textContent = item.duration_seconds + "秒";
+      cover.appendChild(dur);
+    }
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    var heading = document.createElement("h3");
+    heading.textContent = item.title || "未命名项目";
+    meta.appendChild(heading);
+    var when = "";
+    if (item.updated_at) {
+      var date = new Date(item.updated_at);
+      if (!isNaN(date.getTime())) {
+        when = (date.getMonth() + 1) + "月" + date.getDate() + "日 "
+          + String(date.getHours()).padStart(2, "0") + ":"
+          + String(date.getMinutes()).padStart(2, "0");
+      }
+    }
+    var note = [when, item.pending_question || ""].filter(Boolean).join(" · ");
+    if (note) {
+      var sub = document.createElement("p");
+      sub.className = "sub";
+      sub.textContent = note;
+      meta.appendChild(sub);
+    }
+    open.appendChild(cover);
+    open.appendChild(meta);
+
+    var actions = document.createElement("div");
+    actions.className = "actions";
+    var restore = document.createElement("button");
+    restore.type = "button";
+    restore.className = "restore";
+    restore.textContent = "恢复";
+    var remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "remove";
+    remove.textContent = "永久删除";
+
+    restore.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      restore.disabled = true;
+      remove.disabled = true;
+      fetch("/api/v1/projects/" + encodeURIComponent(item.id) + "/restore", { method: "POST" })
+        .then(function (response) {
+          if (!response.ok) throw new Error("restore failed");
+          card.remove();
+          showEmpty();
+        })
+        .catch(function () {
+          restore.disabled = false;
+          remove.disabled = false;
+          restore.textContent = "没恢复";
+        });
+    });
+    remove.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      var name = item.title || "这个项目";
+      if (!window.confirm("永久删除「" + name + "」？对话和文件都去掉，找不回来。")) return;
+      restore.disabled = true;
+      remove.disabled = true;
+      fetch("/api/v1/projects/" + encodeURIComponent(item.id), { method: "DELETE" })
+        .then(function (response) {
+          if (!response.ok) throw new Error("delete failed");
+          card.remove();
+          showEmpty();
+        })
+        .catch(function () {
+          restore.disabled = false;
+          remove.disabled = false;
+          remove.textContent = "没删掉";
+        });
+    });
+    actions.appendChild(restore);
+    actions.appendChild(remove);
+    card.appendChild(open);
+    card.appendChild(actions);
+    cards.appendChild(card);
+  }
+
+  fetch("/api/v1/projects?trashed=true")
+    .then(function (response) { return response.ok ? response.json() : []; })
+    .then(function (items) {
+      if (!Array.isArray(items)) return;
+      items.forEach(addCard);
+      showEmpty();
+    })
+    .catch(function () {
+      empty.hidden = false;
+      empty.textContent = "回收站没有读出来。请确认接口在本机 8020 端口开着。";
+    });
+})();
+</script>
+</body></html>

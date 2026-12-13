@@ -185,6 +185,7 @@ def _build_shot_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
     builder.add_node("await_image_job", nodes.await_image_job)
     builder.add_node("bind_first_frame_asset", nodes.bind_first_frame_asset)
     builder.add_node("build_video_prompt", nodes.build_video_prompt)
+    builder.add_node("video_trigger", nodes.video_trigger)
     builder.add_node("submit_video_job", nodes.submit_video_job)
     builder.add_node("await_video_job", nodes.await_video_job)
     builder.add_node("await_shot_review", nodes.await_shot_review)
@@ -204,7 +205,8 @@ def _build_shot_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
         ["bind_first_frame_asset", "fail_shot_branch"],
     )
     builder.add_edge("bind_first_frame_asset", "build_video_prompt")
-    builder.add_edge("build_video_prompt", "submit_video_job")
+    # 手动闸门：VIDEO_TRIGGER=manual 时停住，等 trigger-video 再提交生视频。
+    builder.add_edge("build_video_prompt", "video_trigger")
     builder.add_conditional_edges(
         "submit_video_job",
         _route_unless_failed("await_video_job"),
@@ -271,7 +273,6 @@ def build_graph(
     )
     builder = StateGraph(GraphState)
     builder.add_node("create_or_load_context", nodes.create_or_load_context)
-    builder.add_node("understand_brief", nodes.understand_brief)
     builder.add_node("research", nodes.research)
     builder.add_node("story", nodes.story)
     builder.add_node("script", nodes.script)
@@ -286,8 +287,7 @@ def build_graph(
     builder.add_node("join_audio", nodes.join_audio)
 
     builder.add_edge(START, "create_or_load_context")
-    builder.add_edge("create_or_load_context", "understand_brief")
-    builder.add_edge("understand_brief", "research")
+    builder.add_edge("create_or_load_context", "research")
     builder.add_edge("research", "story")
     builder.add_edge("story", "script")
     builder.add_edge("script", "dialogue")

@@ -1,8 +1,11 @@
+import shutil
+import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import FileResponse
 from langgraph.graph import END
 from langgraph.types import Command
@@ -11,11 +14,13 @@ from sqlalchemy.orm import Session
 
 from ai_video.api.deps import get_audio_graph, get_graph, get_session
 from ai_video.config import get_settings
+from ai_video.db import SessionLocal
 from ai_video.domain.enums import (
     ArtifactStatus,
     ArtifactType,
     AudioStatus,
     MediaType,
+    ReviewDecisionType,
     ShotStatus,
     WorkflowRunStatus,
 )
@@ -27,6 +32,14 @@ from ai_video.domain.models import (
     WorkflowEvent,
     WorkflowRun,
 )
+from ai_video.workflow.research_progress import reclaim_stale_run
+from ai_video.workflow.research_run import run_research_only
+from ai_video.workflow.script_run import run_script_from_selection
+from ai_video.workflow.storyboard_run import (
+    latest_storyboard,
+    latest_voiceover,
+    run_storyboard_from_voiceover,
+)
 from ai_video.domain.schemas import (
     ArtifactRead,
     AssetRead,
@@ -37,6 +50,7 @@ from ai_video.domain.schemas import (
     ProjectRead,
     ReferenceSlotRead,
     ReviewCreate,
+    ScriptSubmitCreate,
     ShotRead,
     ShotReviewCreate,
     WorkflowEventRead,
@@ -53,12 +67,15 @@ from ai_video.domain.services import (
     compose_if_ready,
     create_project,
     create_review,
+    delete_project_tree,
     get_active_run,
     get_artifact,
     get_asset,
+    get_or_create_first_frame_slot,
     get_project,
     get_shot,
     list_artifacts,
+    materialize_all_shots,
     list_shots_for_project,
     mark_run_failed,
     mark_shot_audio,
@@ -124,6 +141,41 @@ def post_project(payload: ProjectCreate, session: SessionDep):
 @router.get("/projects/{project_id}", response_model=ProjectRead)
 def read_project(project_id: uuid.UUID, session: SessionDep):
     return _project_or_404(session, project_id)
+
+
+@router.post("/projects/{project_id}/trash", status_code=status.HTTP_204_NO_CONTENT)
+def trash_project(project_id: uuid.UUID, session: SessionDep) -> Response:
+    project = _project_or_404(session, project_id)
+    if project.deleted_at is None:
+        project.deleted_at = datetime.now(timezone.utc)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/projects/{project_id}/restore", status_code=status.HTTP_204_NO_CONTENT)
+def restore_project(project_id: uuid.UUID, session: SessionDep) -> Response:
+    project = _project_or_404(session, project_id)
+    project.deleted_at = None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/projects/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_project(project_id: uuid.UUID, session: SessionDep) -> Response:
+    uris = delete_project_tree(session, project_id)
+    if uris is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    _discard_project_files(get_settings().storage_root, project_id, uris)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _discard_project_files(storage_root: str, project_id: uuid.UUID, uris: list[str]) -> None:
+    root = Path(storage_root).resolve()
+    folder = (root / str(project_id)).resolve()
+    if folder.is_dir() and folder != root and folder.is_relative_to(root):
+        shutil.rmtree(folder, ignore_errors=True)
+    for uri in uris:
+        path = resolve_asset_file_path(storage_root, uri)
+        if path is not None and path.is_file():
+            path.unlink(missing_ok=True)
 
 
 @router.get(
@@ -209,6 +261,315 @@ def post_run(project_id: uuid.UUID, session: SessionDep, graph: GraphDep):
 
     session.refresh(run)
     return run
+
+
+@router.post(
+    "/projects/{project_id}/research",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def post_project_research(project_id: uuid.UUID, session: SessionDep):
+    """只开始资料检索。请求马上返回，页面去检索页等结果。"""
+    _project_or_404(session, project_id)
+    artifacts = list_artifacts(session, project_id)
+    active = get_active_run(session, project_id)
+    if active is not None and reclaim_stale_run(session, active):
+        session.commit()
+        active = None
+    if any(item.artifact_type == ArtifactType.RESEARCH for item in artifacts):
+        return {
+            "status": "ready",
+            "workflow_run_id": None if active is None else active.id,
+        }
+    if active is not None:
+        return {"status": "running", "workflow_run_id": active.id}
+    try:
+        run = start_run(session, project_id)
+        session.commit()
+    except PartialFailedBlocksNewRunError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TerminalProjectBlocksNewRunError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ActiveRunExistsError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    threading.Thread(
+        target=run_research_only,
+        args=(project_id, run.id),
+        daemon=True,
+    ).start()
+    return {"status": "started", "workflow_run_id": run.id}
+
+
+
+@router.post(
+    "/projects/{project_id}/script",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def post_project_script(
+    project_id: uuid.UUID,
+    payload: ScriptSubmitCreate,
+    session: SessionDep,
+):
+    """用勾选资料写口播稿。请求马上返回，页面去口播稿页等结果。"""
+    _project_or_404(session, project_id)
+    selected = [item.model_dump() for item in payload.selected_sources]
+    if not selected:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先勾选至少一条资料",
+        )
+
+    artifacts = list_artifacts(session, project_id)
+    research = next(
+        (
+            item
+            for item in reversed(artifacts)
+            if item.artifact_type == ArtifactType.RESEARCH
+            and item.status != ArtifactStatus.SUPERSEDED
+        ),
+        None,
+    )
+    if research is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="还没有资料检索结果",
+        )
+
+    run = get_active_run(session, project_id)
+    if run is not None and reclaim_stale_run(session, run):
+        session.commit()
+        run = get_active_run(session, project_id)
+
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="没有可继续的工作流运行",
+        )
+    if run.status == WorkflowRunStatus.RUNNING:
+        stage = run.current_stage or ""
+        if stage in {"script", "story"}:
+            return {"status": "running", "workflow_run_id": run.id}
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目正在执行其他步骤，请稍后再提交",
+        )
+
+    allowed_stages = {"await_research_review", "await_script_review", "script"}
+    if run.status == WorkflowRunStatus.FAILED and (run.current_stage or "") in {
+        "script",
+        "await_script_review",
+        "await_research_review",
+    }:
+        pass
+    elif run.status == WorkflowRunStatus.AWAITING_REVIEW and (
+        run.current_stage or ""
+    ) in allowed_stages:
+        pass
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前不能开始写口播稿",
+        )
+
+    existing_scripts = [
+        item
+        for item in artifacts
+        if item.artifact_type == ArtifactType.SCRIPT
+        and item.status != ArtifactStatus.SUPERSEDED
+    ]
+    generation = len(
+        [
+            item
+            for item in artifacts
+            if item.artifact_type == ArtifactType.SCRIPT
+        ]
+    )
+
+    set_run_stage(session, run, "script", WorkflowRunStatus.RUNNING)
+    run.last_error = None
+    session.commit()
+
+    threading.Thread(
+        target=run_script_from_selection,
+        args=(project_id, run.id, selected),
+        kwargs={
+            "revision_note": payload.revision_note,
+            "generation": generation,
+        },
+        daemon=True,
+    ).start()
+    return {
+        "status": "started" if not existing_scripts else "regenerating",
+        "workflow_run_id": run.id,
+        "selected_count": len(selected),
+    }
+
+@router.post(
+    "/projects/{project_id}/storyboard",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def post_project_storyboard(
+    project_id: uuid.UUID,
+    session: SessionDep,
+):
+    """口播稿确认后，按段落生成分镜。请求马上返回，页面去分镜设计页等结果。"""
+    _project_or_404(session, project_id)
+    voiceover = latest_voiceover(session, project_id)
+    if voiceover is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="还没有口播稿，不能生成分镜",
+        )
+
+    run = get_active_run(session, project_id)
+    if run is not None and reclaim_stale_run(session, run):
+        session.commit()
+        run = get_active_run(session, project_id)
+    if run is None:
+        # 上一次分镜失败时运行已是终态，允许从这条运行接着重试分镜
+        latest = _latest_run(session, project_id)
+        if (
+            latest is not None
+            and latest.status == WorkflowRunStatus.FAILED
+            and (latest.current_stage or "") in {"storyboard", "await_storyboard_review"}
+        ):
+            run = latest
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="没有可继续的工作流运行",
+        )
+
+    stage = run.current_stage or ""
+    if run.status == WorkflowRunStatus.RUNNING:
+        if stage == "storyboard":
+            return {"status": "running", "workflow_run_id": run.id}
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目正在执行其他步骤，请稍后再提交",
+        )
+
+    storyboard = latest_storyboard(session, project_id)
+    if (
+        storyboard is not None
+        and run.status == WorkflowRunStatus.AWAITING_REVIEW
+        and stage == "await_storyboard_review"
+    ):
+        return {
+            "status": "ready",
+            "workflow_run_id": run.id,
+            "storyboard_artifact_id": storyboard.id,
+        }
+
+    allowed = (
+        run.status == WorkflowRunStatus.AWAITING_REVIEW
+        and stage in {"await_script_review", "script", "await_storyboard_review"}
+    ) or (
+        run.status == WorkflowRunStatus.FAILED
+        and stage in {"storyboard", "await_storyboard_review", "await_script_review"}
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前不能开始生成分镜",
+        )
+
+    generation = len(
+        [
+            item
+            for item in list_artifacts(session, project_id)
+            if item.artifact_type == ArtifactType.STORYBOARD
+        ]
+    )
+    voiceover_id = voiceover.id
+    set_run_stage(session, run, "storyboard", WorkflowRunStatus.RUNNING)
+    run.last_error = None
+    run.heartbeat_at = datetime.now(timezone.utc)
+    session.commit()
+
+    threading.Thread(
+        target=run_storyboard_from_voiceover,
+        args=(project_id, run.id, voiceover_id),
+        kwargs={"generation": generation},
+        daemon=True,
+    ).start()
+    return {"status": "started", "workflow_run_id": run.id}
+
+
+@router.post("/projects/{project_id}/storyboard/confirm")
+def post_confirm_storyboard(project_id: uuid.UUID, session: SessionDep):
+    """确认分镜：审核通过 + 物化镜头 + 建首帧坑位。
+
+    分镜链跑到 await_storyboard_review 后就停住，等这一步。物化出镜头后，
+    「生成镜头」才有镜头可点；首帧坑位建好，生成视频才有图可用。
+    """
+    _project_or_404(session, project_id)
+    storyboard = latest_storyboard(session, project_id)
+    if storyboard is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="还没有分镜，不能确认",
+        )
+    run = get_active_run(session, project_id)
+    stage = (run.current_stage or "") if run else ""
+    if (
+        run is None
+        or run.status != WorkflowRunStatus.AWAITING_REVIEW
+        or stage != "await_storyboard_review"
+    ):
+        existing = list_shots_for_project(session, project_id)
+        if existing:
+            return {"status": "already", "shot_count": len(existing)}
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="分镜当前不在待确认状态",
+        )
+
+    materialized = materialize_all_shots(
+        session,
+        project_id=project_id,
+        content_json=storyboard.content_json or {},
+        limit=get_settings().max_shots_per_project,
+    )
+    if materialized.kept_count == 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="分镜里没有可物化的镜头",
+        )
+    for shot_id in materialized.shot_ids:
+        get_or_create_first_frame_slot(
+            session, project_id=project_id, shot_id=shot_id
+        )
+
+    storyboard.status = ArtifactStatus.APPROVED
+    create_review(
+        session,
+        project_id=project_id,
+        workflow_run_id=run.id,
+        target_type="artifact",
+        target_id=storyboard.id,
+        decision=ReviewDecisionType.APPROVE,
+        comment=None,
+    )
+    set_run_stage(session, run, "await_shot_review", WorkflowRunStatus.AWAITING_SHOT_REVIEW)
+    append_event(
+        session,
+        project_id=project_id,
+        workflow_run_id=run.id,
+        event_type="storyboard_confirmed",
+        payload_json={
+            "artifact_id": str(storyboard.id),
+            "shot_count": materialized.kept_count,
+        },
+    )
+    session.commit()
+    return {
+        "status": "confirmed",
+        "shot_count": materialized.kept_count,
+        "workflow_run_id": str(run.id),
+    }
 
 
 @router.post("/projects/{project_id}/reviews")
@@ -639,18 +1000,19 @@ def read_asset(asset_id: uuid.UUID, session: SessionDep):
 @router.get("/assets/{asset_id}/file")
 def read_asset_file(
     asset_id: uuid.UUID,
-    session: SessionDep,
     download: int = 0,
 ):
-    asset = get_asset(session, asset_id)
-    if asset is None:
-        raise HTTPException(status_code=404, detail="素材不存在")
-    path = resolve_asset_file_path(
-        get_settings().storage_root, asset.storage_uri
-    )
+    """手动管 session：响应发出前释放连接，避免 FileResponse 流式期间挂住。"""
+    with SessionLocal() as session:
+        asset = get_asset(session, asset_id)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="素材不存在")
+        path = resolve_asset_file_path(
+            get_settings().storage_root, asset.storage_uri
+        )
+        media_type = _asset_file_media_type(asset)
     if path is None:
         raise HTTPException(status_code=404, detail="素材文件不存在")
-    media_type = _asset_file_media_type(asset)
     headers: dict[str, str] = {}
     if download == 1:
         filename = f"{asset_id}.{_asset_file_extension(media_type)}"
@@ -721,6 +1083,74 @@ def post_shot_review(
     )
     session.commit()
     return _review_response(review, run.id)
+
+
+@router.post("/projects/{project_id}/shots/{shot_id}/trigger-video")
+def post_trigger_video(
+    project_id: uuid.UUID,
+    shot_id: uuid.UUID,
+    session: SessionDep,
+    graph: GraphDep,
+):
+    """放行手动视频闸门：恢复该镜 video_trigger 的 interrupt，提交生视频。
+
+    仅当镜头停在闸门（首帧已就绪、还没提交生视频）时可用。派欧云按次扣费，
+    必须由用户点「生成镜头」触发，内容审通过不再自动生视频。
+    """
+    _project_or_404(session, project_id)
+    shot = get_shot(session, shot_id)
+    if shot is None or shot.project_id != project_id:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+
+    run = get_active_run(session, project_id)
+    if run is None or run.status in TERMINAL_RUN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目当前没有可恢复的运行",
+        )
+
+    match = _matching_video_trigger_interrupt(graph, run.thread_id, shot.id)
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该镜头没有待触发的视频生成中断",
+        )
+
+    try:
+        graph.invoke(
+            Command(resume={match.id: {"decision": "generate"}}),
+            config=_graph_config(run.thread_id),
+        )
+    except Exception as error:
+        _persist_graph_failure(
+            session,
+            run.id,
+            error,
+            operation="video_trigger_resume",
+        )
+        raise _graph_failure_response(error) from error
+
+    session.commit()
+    session.refresh(run)
+    return {
+        "status": "generating",
+        "workflow_run_id": str(run.id),
+        "shot_id": str(shot.id),
+    }
+
+
+def _matching_video_trigger_interrupt(graph, thread_id: str, shot_id: uuid.UUID):
+    """只匹配 kind=video_trigger 的中断，别误命中镜头审的 shot_review。"""
+    snapshot = graph.get_state(_graph_config(thread_id), subgraphs=True)
+    for item in _pending_interrupts(snapshot):
+        value = getattr(item, "value", None)
+        if (
+            isinstance(value, dict)
+            and value.get("kind") == "video_trigger"
+            and _same_shot_id(value.get("shot_id"), shot_id)
+        ):
+            return item
+    return None
 
 
 @router.post("/shots/{shot_id}/retry")

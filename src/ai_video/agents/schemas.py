@@ -11,12 +11,6 @@ class ContentOutput(BaseModel):
     revision_note: str | None = None
 
 
-class CreativeBriefOut(ContentOutput):
-    title: str
-    objective: str
-    constraints: dict[str, Any]
-
-
 class ResearchOut(ContentOutput):
     key_points: list[str]
     sources: list[dict[str, Any]]
@@ -59,6 +53,11 @@ class StoryboardShot(BaseModel):
     duration_seconds: float = Field(gt=0)
     visual_description: str
     dialogue_ref: str | None = None
+    # 分镜页上的「运镜」「运动」；「台词」是 narration（口播稿这一段的旁白原文）
+    camera_movement: str | None = None
+    motion: str | None = None
+    narration: str | None = None
+    voiceover_index: int | None = None
 
 
 class StoryboardOut(ContentOutput):

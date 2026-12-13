@@ -1,0 +1,3135 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><link rel="stylesheet" href="shared.css">
+<style>
+.body{flex:1;padding:28px 32px;display:flex;flex-direction:column;min-height:0}
+.hint{font-size:16px;line-height:26px;margin-bottom:16px}
+.box{
+  flex:1;border-radius:10px;
+  position:relative;
+}
+.box .btn{position:absolute;right:20px;bottom:20px}
+.typed{padding:22px 28px;font-size:16px;line-height:28px;max-width:1100px}
+.scroll{
+  position:absolute;right:8px;top:12px;bottom:12px;width:6px;border-radius:3px;
+}
+.scroll::after{content:"";position:absolute;left:0;top:0;width:6px;height:42%;border-radius:3px}
+</style>
+<style>
+.body{padding:18px 28px 20px;gap:14px}
+.chat{
+  flex:1;min-height:0;overflow-y:auto;
+  display:flex;flex-direction:column;gap:18px;
+  padding:8px 6px 4px;
+}
+.msg{display:flex;gap:12px;align-items:flex-start;max-width:860px}
+.msg.user{align-self:flex-end;flex-direction:row-reverse}
+.avatar{
+  width:36px;height:36px;border-radius:50%;flex:none;
+  display:flex;align-items:center;justify-content:center;
+  font-size:12px;font-weight:700;letter-spacing:.2px;
+}
+.msg.ai .avatar{background:#2A3B66;color:#C9D7FF;border:1px solid #3D5488}
+.msg.user .avatar{background:#3A3358;color:#E4DBFF;border:1px solid #5A5080}
+.bubble{
+  border-radius:12px;padding:12px 16px;
+  font-size:15px;line-height:26px;
+}
+.msg.ai .bubble{
+  background:#232B3D;border:1px solid #34415A;color:#E7EDF7;
+  border-top-left-radius:4px;
+}
+.msg.user .bubble{
+  background:#2A3F78;border:1px solid #3E5AA8;color:#F4F7FC;
+  border-top-right-radius:4px;
+}
+.msg.pending .bubble{
+  color:#B7C3D9;
+  animation:pending-pulse 1.1s ease-in-out infinite;
+}
+@keyframes pending-pulse{50%{opacity:.45}}
+.who{font-size:12px;color:#93A0B8;margin-bottom:4px}
+.msg.user .who{text-align:right}
+.composer{
+  flex:none;height:132px;position:relative;
+  border:1px solid #31405A;border-radius:12px;background:#121824;
+}
+.composer .placeholder{
+  padding:16px 18px;font-size:15px;color:#7E8BA3;
+}
+.composer-actions{
+  position:absolute;right:12px;bottom:12px;z-index:2;
+  display:flex;align-items:center;gap:6px;
+}
+.composer .btn{
+  position:static;
+  height:40px;padding:0 18px;cursor:pointer;
+}
+.composer .btn:hover{background:#5C8DFF}
+.composer .btn:active{background:#3264E0}
+.composer .btn:disabled,
+.composer .btn:disabled:hover{
+  opacity:1;cursor:default;background:#3A4256;color:#8E9BB3;box-shadow:none;
+}
+.send-note{font-size:13px;line-height:20px;color:#F0C36A;flex:none}
+.send-note[hidden]{display:none}
+.composer textarea{
+  width:100%;height:100%;border:none;resize:none;outline:none;background:transparent;
+  color:#E4EAF4;font:inherit;font-size:15px;line-height:26px;
+  padding:16px 112px 16px 18px;
+}
+.composer.asking textarea{padding-right:188px}
+.composer .cancel-answer{
+  /* 大小和字体大小与「发送」一致：高 40px、左右内边距 18px、16px 字。颜色保持原样。 */
+  height:40px;padding:0 18px;border-radius:8px;cursor:pointer;white-space:nowrap;
+  background:#1B2130;border:1px solid #3A4660;color:#D5DDEC;
+  font:inherit;font-size:16px;line-height:1;
+}
+.composer .cancel-answer:hover{background:#243044;color:#F4F7FC}
+.composer .cancel-answer:disabled{opacity:.45;cursor:default}
+.composer .cancel-answer[hidden]{display:none}
+.composer textarea::placeholder{color:#7E8BA3}
+.composer textarea:disabled{color:#6E7A90;cursor:not-allowed}
+.composer.locked{background:#161C28;border-color:#2A3346}
+.composer.locked textarea::placeholder{color:#667288}
+.choices{display:flex;flex-direction:column;gap:8px;flex:none}
+.choices[hidden]{display:none}
+.choices .hint{font-size:13px;line-height:20px;color:#9DB0CE}
+.choices button{
+  display:flex;align-items:flex-start;gap:10px;width:100%;
+  text-align:left;border-radius:12px;padding:12px 14px;cursor:pointer;
+  background:#1B2130;border:1px solid #447AF8;color:#E7EDF7;
+  font:inherit;font-size:15px;line-height:22px;
+}
+.choices button:hover{background:rgba(68,122,248,.16)}
+.choices button.picked{background:rgba(68,122,248,.2)}
+.choices button.picked .mark{background:#447AF8}
+.choices button:disabled{opacity:.55;cursor:default}
+.choices button .mark{
+  width:16px;height:16px;margin-top:3px;border-radius:50%;flex:none;
+  border:2px solid #447AF8;background:transparent;
+}
+.composer[hidden]{display:none}
+.confirm-bar{
+  flex:none;display:flex;justify-content:flex-end;align-items:center;gap:12px;
+  min-height:72px;
+}
+.confirm-bar[hidden]{display:none}
+.confirm-bar .btn{position:static;height:40px;padding:0 18px;cursor:pointer}
+.confirm-bar .btn:hover{background:#5C8DFF}
+.confirm-bar .btn:disabled{opacity:.45;cursor:default}
+.confirm-bar .keep{
+  height:40px;padding:0 18px;border-radius:8px;cursor:pointer;
+  background:#232B3D;border:1px solid #3A4660;color:#D5DDEC;
+  font:inherit;font-size:15px;
+}
+.confirm-bar .keep:hover{background:#2C3548}
+.confirm-bar .keep:disabled{opacity:.45;cursor:default}
+/* 口播稿「依据」里的资料链接：颜色与资料检索页的来源链接一致，「依据：」仍是灰色 */
+#panel-script .cite a.cite-link,
+#panel-script .cite button.cite-link{
+  color:#9DB8FF;cursor:pointer;text-decoration:none;
+  background:none;border:none;padding:0;margin:0;font:inherit;
+}
+#panel-script .cite a.cite-link:hover,
+#panel-script .cite button.cite-link:hover{text-decoration:underline}
+#panel-script .cite a.cite-link:focus-visible,
+#panel-script .cite button.cite-link:focus-visible{outline:2px solid #9DB8FF;outline-offset:2px;border-radius:2px}
+/* 从口播稿依据跳到资料检索的那一条时，短暂标出 */
+#panel-research .item.cite-target{box-shadow:0 0 0 2px #9DB8FF}
+/* 各节点推进按钮：未就绪或已结束时用实灰色，不用降低透明度的蓝/紫。不影响「发送」和「取消回答」。 */
+.node-action:disabled,
+.node-action:disabled:hover,
+.node-action:disabled:active,
+.confirm-bar .btn.node-action:disabled,
+.confirm-bar .btn.node-action:disabled:hover,
+.confirm-bar .keep.node-action:disabled,
+.confirm-bar .keep.node-action:disabled:hover{
+  opacity:1;cursor:default;
+  background:#3A4256;color:#8E9BB3;border-color:#3A4256;box-shadow:none;
+}
+</style>
+<link rel="stylesheet" href="project-panels.css">
+</head>
+<body>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  if (params.get("sample") === "hanyu") document.documentElement.setAttribute("data-sample", "hanyu");
+  var name = (location.hash || "").replace(/^#/, "");
+  if (name === "research" || name === "script" || name === "work") {
+    document.documentElement.setAttribute("data-start", name);
+  }
+})();
+</script>
+<div class="app">
+  <header class="topbar">
+    <a class="back" href="index.html">视频工作台</a>
+    <div class="title">新建项目</div>
+  </header>
+  <nav class="steps" aria-label="项目阶段">
+    <button class="step current" type="button" data-panel="brief"><svg class="thumb-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.6" fill="currentColor"/></svg> 需求</button>
+    <button class="step" type="button" data-panel="research"><svg class="thumb-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.6" fill="currentColor"/></svg> 资料检索</button>
+    <button class="step" type="button" data-panel="script"><svg class="thumb-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.6" fill="currentColor"/></svg> 口播稿</button>
+    <button class="step" type="button" data-panel="work"><svg class="thumb-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3.6" fill="currentColor"/></svg> 分镜设计</button>
+  </nav>
+  <main class="body panel" id="panel-brief">
+    <div class="chat" id="chat"></div>
+    <div class="choices" id="choices" hidden></div>
+    <div class="send-note" id="send-note" hidden></div>
+    <div class="composer" id="composer">
+      <textarea id="draft" placeholder="请描述你的需求…"></textarea>
+      <div class="composer-actions">
+        <button class="btn" id="send" type="button">发送</button>
+        <button class="cancel-answer" id="cancel-answer" type="button" hidden>取消回答</button>
+      </div>
+    </div>
+    <div class="confirm-bar" id="confirm-bar" hidden>
+      <button class="keep node-action" id="continue-talk" type="button" disabled>继续沟通需求</button>
+      <button class="btn node-action" id="confirm-research" type="button" disabled>需求确认，开始检索资料</button>
+    </div>
+  </main>
+  <main class="panel" id="panel-research" hidden>
+    <div class="research-layout">
+      <aside class="col left brief-col">
+        <div class="left-body">
+          <div class="shot-name">原始需求</div>
+          <div class="field"><label>主题：</label><div class="val" id="req-topic">需求还在收集。</div></div>
+          <div class="field"><label>制作目标：</label><div class="val" id="req-objective">—</div></div>
+          <div class="field"><label>受众：</label><div class="val" id="req-audience">—</div></div>
+          <div class="field"><label>时长：</label><div class="val" id="req-duration">—</div></div>
+          <div class="field"><label>视觉风格：</label><div class="val" id="req-style">—</div></div>
+        </div>
+        <div class="left-foot">
+          <button class="gen node-action" id="research-submit" type="button" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+            提交资料，生成口播稿
+          </button>
+        </div>
+      </aside>
+      <section class="col research-main">
+        <div class="research-scroll">
+    <p class="sample-empty">需求确认后，检索到的资料会列在这里。</p>
+    <div class="lead">检索 韩愈 相关资料如下，请选择采纳的部分：</div>
+    <div class="list">
+      <div class="item" data-source-index="1"><div class="cb on"></div><div>
+        <h3>资料1：韩愈《论佛骨表》</h3>
+        <p>详细内容：元和十四年正月，韩愈上《论佛骨表》，反对迎佛骨入宫。唐宪宗大怒，韩愈被贬为潮州刺史。</p>
+        <p class="src">来源：<a href="https://dfz.gd.gov.cn/zjgd/content/post_3045223.html" target="_blank" rel="noopener noreferrer">广东省情网《人文潮州｜韩愈刺潮》</a></p>
+      </div></div>
+      <div class="item" data-source-index="2"><div class="cb on"></div><div>
+        <h3>资料2：韩愈《祭鳄鱼文》</h3>
+        <p>详细内容：韩愈到潮州后，得知恶溪有鳄鱼伤害百姓的牲畜，于是撰写《祭鳄鱼文》，组织吏民驱除鳄患。</p>
+        <p class="src">来源：<a href="https://dfz.gd.gov.cn/index/ztlm/szfzg/sqxkt/content/post_3247072.html" target="_blank" rel="noopener noreferrer">广东省情网《韩愈与潮州》</a></p>
+      </div></div>
+      <div class="item" data-source-index="3"><div class="cb"></div><div>
+        <h3>资料3：韩愈《潮州请置乡校牒》</h3>
+        <p>详细内容：韩愈请求在潮州兴办州学，推荐赵德专管州学，并拿出自己的俸禄，作为办学经费和学生的伙食补贴。</p>
+        <p class="src">来源：<a href="https://www.shidianguji.com/zh/book/SBCK147/chapter/SBCK147_728" target="_blank" rel="noopener noreferrer">识典古籍《潮州请置乡校牒》</a></p>
+      </div></div>
+      <div class="item" data-source-index="4"><div class="cb"></div><div>
+        <h3>资料4：韩愈《左迁至蓝关示侄孙湘》</h3>
+        <p>详细内容：赴潮州途中，韩愈在蓝关写下这首诗，其中有“云横秦岭家何在，雪拥蓝关马不前”，把贬谪路上的心情写进了诗里。</p>
+        <p class="src">来源：<a href="http://www.yrcc.gov.cn/hhwh/wxyc/202403/t20240323_427932.html" target="_blank" rel="noopener noreferrer">黄河网《百代文宗——记焦作历史廉政人物韩愈》</a></p>
+      </div></div>
+    </div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <main class="body panel" id="panel-script" hidden>
+    <p class="sample-empty">口播稿还没有。</p>
+    <div class="script-live">
+      <div class="h" id="script-status"></div>
+      <div id="script-segments"></div>
+    </div>
+    <div class="sample-script">
+      <div class="seg-title">第一段（10秒）：</div>
+      <div class="ta" contenteditable="true" spellcheck="false">小朋友，韩愈因为劝皇帝别迎佛骨，被贬到潮州。刚到时他很沮丧，但很快振作起来，用仁心治理一方百姓。</div>
+      <div class="cite">依据：材料1：《论佛骨表》</div>
+      <div class="seg-title">第二段（8秒）：</div>
+      <div class="ta" contenteditable="true" spellcheck="false">路上，他写下《左迁至蓝关示侄孙湘》，其中就有大家熟悉的「云横秦岭家何在，雪拥蓝关马不前」，把委屈和决心放进诗里；</div>
+      <div class="cite">依据：材料2：《左迁至蓝关示侄孙湘》</div>
+    </div>
+    <div class="actions">
+      <button class="btn node-action" type="button" data-goto="work" id="script-confirm" disabled>确认，进行分镜设计</button>
+      <button class="btn secondary node-action" type="button" id="script-regen" disabled>重新生成一版</button>
+    </div>
+  </main>
+  <div class="panel" id="panel-work" hidden>
+    <p class="sample-empty" id="work-empty">分镜还没有。</p>
+    <div class="work">
+      <aside class="col left">
+        <div class="left-body">
+          <div class="shot-name" id="work-shot-name">镜头1</div>
+          <div class="field"><label>台词：</label><div class="val" id="work-line" contenteditable="true" spellcheck="false">小朋友，韩愈因为劝皇帝别迎佛骨，被贬到潮州。刚到时他很沮丧，但很快振作起来，用仁心治理一方百姓。</div></div>
+          <div class="field"><label>画面：</label><div class="val" id="work-visual" contenteditable="true" spellcheck="false">韩愈被贬到潮州，初到时神情低落，但很快振作，开始治理一方。</div></div>
+          <div class="field"><label>运镜：</label><div class="val" id="work-camera" contenteditable="true" spellcheck="false">中景固定，缓慢推进人物</div></div>
+          <div class="field"><label>运动：</label><div class="val" id="work-motion" contenteditable="true" spellcheck="false">船缓缓靠岸，韩愈抬头望向岸边，衣袖被江风轻轻吹动</div></div>
+          <div class="field"><label>时长：</label><div class="val" id="work-duration" contenteditable="true" spellcheck="false">5秒</div></div>
+        </div>
+        <div class="left-foot">
+          <button class="gen" type="button" id="gen-shot-video">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            <span id="gen-shot-label">生成镜头</span>
+          </button>
+        </div>
+      </aside>
+      <section class="col center-stage" style="position:relative">
+        <div class="colhead">
+          参考图
+          <div class="center-tools">
+            <button class="mini" type="button" id="ref-pick-library">+素材库</button>
+            <button class="mini" type="button" id="ref-upload">+ 上传</button>
+            <button class="mini" type="button">+ 生成</button>
+          </div>
+        </div>
+        <div class="refs" id="ref-slots">
+          <figure class="ref slot" data-slot="three_view">
+            <div class="pic contain"><span class="ph">＋</span></div>
+            <figcaption>三视图</figcaption>
+          </figure>
+          <figure class="ref slot" data-slot="first_frame">
+            <div class="pic"><span class="ph">＋</span></div>
+            <figcaption>首帧</figcaption>
+          </figure>
+          <figure class="ref slot" data-slot="last_frame">
+            <div class="pic"><span class="ph">＋</span></div>
+            <figcaption>尾帧</figcaption>
+          </figure>
+          <figure class="ref slot" data-slot="key_frame">
+            <div class="pic"><span class="ph">＋</span></div>
+            <figcaption>关键帧</figcaption>
+          </figure>
+          <figure class="ref slot" data-slot="prop">
+            <div class="pic prop"><span class="ph">＋</span></div>
+            <figcaption>物品</figcaption>
+          </figure>
+        </div>
+        <div class="canvas">
+          <img class="bg" src="assets/shot1.jpg" alt="">
+          <div class="shade"></div>
+        </div>
+        <div class="final-player" id="final-player" hidden>
+          <button class="fp-close" type="button" id="final-close" aria-label="关闭">✕</button>
+          <div class="fp-title">成片播放</div>
+          <video id="final-video" controls playsinline></video>
+        </div>
+      </section>
+      <aside class="col right">
+        <div class="colhead">镜头版本</div>
+        <div class="versions">
+          <button class="ver active" type="button">
+            <div class="pic"><img src="assets/shot1.jpg" alt=""></div>
+            <div class="name">镜头视频V2</div>
+          </button>
+          <button class="ver" type="button">
+            <div class="pic"><img src="assets/shot2.jpg" alt=""></div>
+            <div class="name">镜头视频V1</div>
+          </button>
+        </div>
+      </aside>
+    </div>
+    <footer class="bottom">
+      <div class="strip">
+        <div class="strip-head">镜头带</div>
+        <div class="strip-body" id="work-strip">
+          <div class="shot active"><img src="assets/shot1.jpg" alt=""><div class="cap"><div class="n">镜头1</div><div class="s">船到潮州</div><div class="st wait">待放行</div></div></div>
+          <div class="shot"><img src="assets/shot2.jpg" alt=""><div class="cap"><div class="n">镜头2</div><div class="s">江风掀衣</div><div class="st doing">生成中</div></div></div>
+          <div class="shot"><img src="assets/shot3.jpg" alt=""><div class="cap"><div class="n">镜头3</div><div class="s">登岸回头</div><div class="st review">待审</div></div></div>
+          <div class="shot"><img src="assets/shot4.jpg" alt=""><div class="cap"><div class="n">镜头4</div><div class="s">岸边民居</div><div class="st fix">需处理</div></div></div>
+          <div class="shot"><img src="assets/shot5.jpg" alt=""><div class="cap"><div class="n">镜头5</div><div class="s">仁心施治</div><div class="st pass">已通过</div></div></div>
+          <div class="shot"><img src="assets/shot6.jpg" alt=""><div class="cap"><div class="n">镜头6</div><div class="s">百病来求</div><div class="st wait">待放行</div></div></div>
+        </div>
+      </div>
+      <div class="compose"><button class="btn node-action" id="compose-video" type="button" disabled>合成视频</button></div>
+    </footer>
+  </div>
+</div>
+<script src="project-nav.js"></script>
+<script>
+(function () {
+  var chat = document.getElementById("chat");
+  var choices = document.getElementById("choices");
+  var composer = document.getElementById("composer");
+  var draft = document.getElementById("draft");
+  var send = document.getElementById("send");
+  var cancelAnswer = document.getElementById("cancel-answer");
+  var sendNote = document.getElementById("send-note");
+  var confirmBar = document.getElementById("confirm-bar");
+  var continueTalk = document.getElementById("continue-talk");
+  var confirmResearch = document.getElementById("confirm-research");
+  var sample = new URLSearchParams(location.search).get("sample") === "hanyu";
+  var queryIntakeId = sample ? "" : new URLSearchParams(location.search).get("id");
+  var storedIntakeId = "";
+  try { storedIntakeId = sessionStorage.getItem("brief-intake-id") || ""; } catch (error) {}
+  var intakeId = sample ? "" : (window.ProjectNav
+    ? ProjectNav.resolveIntakeId(queryIntakeId, storedIntakeId, document.referrer)
+    : (queryIntakeId || ""));
+  var researchLive = false;
+  var researchStarted = false;
+  var scriptLive = false;
+  var scriptStarted = false;
+  var scriptTimer = 0;
+  var lastSelectedSources = null;
+  var projectId = null;
+  // ===== 工作流进度：给口播稿依据链接找原文，并决定各节点推进按钮是蓝还是灰 =====
+  var flow = {
+    known: false,
+    hasRun: false,
+    stage: "",
+    runStatus: "",
+    researchSources: [],
+    hasResearchArtifact: false,
+    selectedSources: [],
+    hasScript: false,
+    hasStoryboard: false,
+    shots: [],
+    compositionStatus: "idle",
+    compositionAssetId: null
+  };
+  var briefDone = false;
+  var flowTimer = 0;
+  var flowInFlight = false;
+
+  var sending = false;
+  var agentDown = false;
+  var slowTimer = 0;
+  var CANCEL_ANSWER = "用户取消回答";
+  var DIRECT_PREFIX = "以上都不是，直接输入：";
+  var directEntry = false;
+  var composingDraft = false;
+  var lastTyped = "";
+
+  function typedDraft() {
+    var value = draft.value || "";
+    if (value.indexOf(DIRECT_PREFIX) === 0) return value.slice(DIRECT_PREFIX.length);
+    return value;
+  }
+
+  function installDirectPrefix() {
+    var typed = typedDraft();
+    var next = DIRECT_PREFIX + typed;
+    if (draft.value !== next) draft.value = next;
+    draft.placeholder = "";
+    lastTyped = typed;
+  }
+
+  function removeDirectPrefix() {
+    if ((draft.value || "").indexOf(DIRECT_PREFIX) === 0) {
+      draft.value = draft.value.slice(DIRECT_PREFIX.length);
+    }
+  }
+
+  function prefixLocked() {
+    return directEntry && !draft.disabled && !composingDraft;
+  }
+
+  function clampDirectCaret() {
+    if (!prefixLocked() || document.activeElement !== draft) return;
+    var min = DIRECT_PREFIX.length;
+    var start = draft.selectionStart;
+    var end = draft.selectionEnd;
+    if (start == null || end == null) return;
+    if (start < min || end < min) {
+      draft.setSelectionRange(Math.max(start, min), Math.max(end, min));
+    }
+  }
+
+  function focusDraft() {
+    var brief = document.getElementById("panel-brief");
+    if (!brief || brief.hidden || draft.disabled) return;
+    draft.focus();
+    if (!directEntry) return;
+    var caret = draft.value.length;
+    draft.setSelectionRange(caret, caret);
+  }
+
+  function bubble(role, text) {
+    var row = document.createElement("div");
+    row.className = "msg " + (role === "user" ? "user" : "ai");
+    var avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.textContent = role === "user" ? "你" : "AI";
+    var body = document.createElement("div");
+    var bubbleText = document.createElement("div");
+    bubbleText.className = "bubble";
+    bubbleText.textContent = text;
+    body.appendChild(bubbleText);
+    row.appendChild(avatar);
+    row.appendChild(body);
+    chat.appendChild(row);
+    chat.scrollTop = chat.scrollHeight;
+    return row;
+  }
+
+  function render(data) {
+    chat.textContent = "";
+    data.messages.forEach(function (item) {
+      bubble(item.role, visibleText(item.content));
+    });
+    choices.textContent = "";
+    var asking = data.ask && data.ask.options && data.ask.options.length;
+    choices.hidden = !asking;
+    if (asking) {
+      var hint = document.createElement("div");
+      hint.className = "hint";
+      hint.textContent = "请选择或输入您的答案：";
+      choices.appendChild(hint);
+      data.ask.options.forEach(function (option) {
+        if (option.label === "自己输入" || option.label === "拒绝回答" || option.label === "取消回答" || option.label === CANCEL_ANSWER) return;
+        choices.appendChild(optionButton(option.label, function (button) {
+          button.classList.add("picked");
+          submit(option.label);
+        }));
+      });
+    }
+    sending = false;
+    window.clearTimeout(slowTimer);
+    projectId = data.project_id || null;
+    var heading = document.querySelector(".topbar .title");
+    if (heading && !sample) {
+      var named = data.collected && data.collected.project_name;
+      var topic = named || (data.collected && data.collected.topic);
+      var firstUser = (data.messages || []).filter(function (item) {
+        return item.role === "user" && item.content;
+      })[0];
+      var name = topic || (firstUser && firstUser.content) || "";
+      if (name) heading.textContent = "项目：" + String(name).slice(0, 40);
+    }
+    var done = surveyDone(data);
+    send.textContent = "发送";
+    confirmBar.hidden = !done;
+    composer.hidden = done;
+    if (done) choices.hidden = true;
+    briefDone = !!done;
+    confirmResearch.textContent = "需求确认，开始检索资料";
+    paintCollected(data.collected);
+    applyComposer(false, !!asking && !done);
+    showSendNote("");
+    if (!done) focusDraft();
+    writeCachedView(data);
+    if (data.id) rememberIntake(data.id);
+    else if (intakeId) ProjectNav.stampProjectLinks(document, intakeId);
+    startFlowWatch();
+    updateNodeButtons();
+    maybeResumeResearch();
+    maybeResumeScript();
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function fail(text) {
+    bubble("assistant", text);
+    noteAgentDown(text);
+  }
+
+  function noteAgentDown(text) {
+    var msg = String(text || "");
+    if (
+      msg.indexOf("智能体连不上") !== 0 &&
+      msg.indexOf("接口 8020") === -1 &&
+      msg.indexOf("API 未启动") === -1
+    ) return;
+    agentDown = true;
+    send.disabled = true;
+    cancelAnswer.disabled = true;
+    var buttons = choices.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
+  }
+
+  function optionButton(label, onClick) {
+    var button = document.createElement("button");
+    button.type = "button";
+    var mark = document.createElement("span");
+    mark.className = "mark";
+    mark.setAttribute("aria-hidden", "true");
+    var text = document.createElement("span");
+    text.textContent = label;
+    button.appendChild(mark);
+    button.appendChild(text);
+    button.addEventListener("click", function () { onClick(button); });
+    return button;
+  }
+
+  function visibleText(text) {
+    return String(text || "")
+      .replace(/\{[^{}]*是否完成需求调研[^{}]*\}/g, "")
+      .replace(/是否完成需求调研\s*[:：]\s*[是否]/g, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  function surveyDone(data) {
+    return data.survey_done === true;
+  }
+
+  function detailText(data) {
+    if (!data) return "这句话没送出去";
+    if (typeof data.detail === "string") return data.detail;
+    if (data.detail && typeof data.detail.message === "string") return data.detail.message;
+    return "这句话没送出去";
+  }
+
+  function applyComposer(ready, asking) {
+    composer.classList.toggle("locked", ready);
+    draft.disabled = ready;
+    send.disabled = ready;
+    directEntry = !ready && !!asking;
+    var showCancel = !ready && !!asking;
+    cancelAnswer.hidden = !showCancel;
+    composer.classList.toggle("asking", showCancel);
+    if (ready) {
+      removeDirectPrefix();
+      draft.placeholder = "需求已记下";
+    } else if (asking) {
+      installDirectPrefix();
+    } else {
+      removeDirectPrefix();
+      draft.placeholder = "请描述你的需求…";
+    }
+  }
+
+  function showSendNote(text) {
+    sendNote.hidden = !text;
+    sendNote.textContent = text || "";
+  }
+
+  function rememberIntake(id) {
+    if (!id) return;
+    intakeId = String(id);
+    try { sessionStorage.setItem("brief-intake-id", intakeId); } catch (error) {}
+    try {
+      var pendingSurface = sessionStorage.getItem("project-surface:pending");
+      if (pendingSurface && !sessionStorage.getItem("project-surface:intake:" + intakeId)) {
+        sessionStorage.setItem("project-surface:intake:" + intakeId, pendingSurface);
+        sessionStorage.removeItem("project-surface:pending");
+      }
+    } catch (error) {}
+    if (new URLSearchParams(location.search).get("id") !== intakeId) {
+      history.replaceState(
+        { panel: ProjectNav.panelFromLocation(location.hash) },
+        "",
+        "project.html?id=" + encodeURIComponent(intakeId) + location.hash
+      );
+    }
+    ProjectNav.stampProjectLinks(document, intakeId);
+  }
+
+  function surfaceKey() {
+    if (sample) return "project-surface:sample:hanyu";
+    if (intakeId) return "project-surface:intake:" + intakeId;
+    return "project-surface:pending";
+  }
+
+  function readSurface() {
+    try {
+      var data = JSON.parse(sessionStorage.getItem(surfaceKey()) || "null");
+      if (!data || typeof data !== "object") return null;
+      return data;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function captureSurface() {
+    var data = { draft: directEntry ? typedDraft() : draft.value };
+    if (sample || researchLive) {
+      var lead = document.querySelector("#panel-research .lead");
+      var list = document.querySelector("#panel-research .list");
+      data.research = {
+        lead: lead ? lead.textContent : "",
+        html: list ? list.innerHTML : ""
+      };
+    }
+    if (sample) {
+      data.script = Array.prototype.map.call(document.querySelectorAll("#panel-script .sample-script .ta, #script-segments .ta"), function (node) {
+      return node.textContent || "";
+    });
+    data.hasScript = document.documentElement.classList.contains("has-script");
+    var statusNode = document.getElementById("script-status");
+    data.scriptStatus = statusNode ? statusNode.textContent || "" : "";
+    data.scriptHtml = (document.getElementById("script-segments") || {}).innerHTML || "";
+      var versions = document.querySelectorAll("#panel-work .ver");
+      var active = 0;
+      for (var i = 0; i < versions.length; i++) {
+        if (versions[i].classList.contains("active")) active = i;
+      }
+      data.work = {
+        fields: Array.prototype.map.call(document.querySelectorAll("#panel-work .val"), function (node) {
+          return node.textContent;
+        }),
+        refs: Array.prototype.map.call(document.querySelectorAll("#panel-work .ref figcaption"), function (node) {
+          return node.textContent;
+        }),
+        version: active
+      };
+    }
+    try { sessionStorage.setItem(surfaceKey(), JSON.stringify(data)); } catch (error) {}
+  }
+
+  function applySurface(data) {
+    if (!data) return;
+    if (typeof data.draft === "string") draft.value = data.draft;
+    if (data.research) {
+      var lead = document.querySelector("#panel-research .lead");
+      var list = document.querySelector("#panel-research .list");
+      if (lead) lead.textContent = data.research.lead || "";
+      if (list) list.innerHTML = data.research.html || "";
+      if (!sample) {
+        researchLive = true;
+        document.documentElement.classList.add("has-research");
+      }
+      var restored = document.querySelectorAll("#panel-research .list .item");
+      for (var ri = 0; ri < restored.length; ri++) {
+        if (!restored[ri].getAttribute("data-source-index")) {
+          restored[ri].setAttribute("data-source-index", String(ri + 1));
+        }
+      }
+    }
+    if (data.hasScript) {
+      document.documentElement.classList.add("has-script");
+      scriptLive = true;
+      if (data.scriptHtml) {
+        var live = document.getElementById("script-segments");
+        if (live) live.innerHTML = data.scriptHtml;
+      }
+      if (data.scriptStatus) setScriptStatus(data.scriptStatus, false);
+    } else if (data.script) {
+      var areas = document.querySelectorAll("#panel-script .sample-script .ta, #script-segments .ta");
+      for (var i = 0; i < data.script.length && i < areas.length; i++) {
+        areas[i].textContent = data.script[i];
+      }
+    }
+    if (data.work) {
+      var fields = document.querySelectorAll("#panel-work .val");
+      var values = data.work.fields || [];
+      for (var f = 0; f < values.length && f < fields.length; f++) fields[f].textContent = values[f];
+      var keep = data.work.refs || [];
+      var figures = Array.prototype.slice.call(document.querySelectorAll("#panel-work .ref"));
+      var cursor = 0;
+      figures.forEach(function (figure) {
+        // 固定坑位由后端渲染，不参与离开前快照的还原。
+        if (figure.classList.contains("slot")) return;
+        var caption = figure.querySelector("figcaption");
+        var text = caption ? caption.textContent : "";
+        if (keep[cursor] === text) cursor += 1;
+        else figure.remove();
+      });
+      var versions = document.querySelectorAll("#panel-work .ver");
+      var picked = versions[data.work.version] || versions[0];
+      for (var v = 0; v < versions.length; v++) versions[v].classList.remove("active");
+      if (picked) picked.classList.add("active");
+    }
+  }
+
+  function readCachedView(id) {
+    if (!id) return null;
+    try {
+      var data = JSON.parse(sessionStorage.getItem("brief-intake-view:" + id) || "null");
+      if (!data || !Array.isArray(data.messages)) return null;
+      return data;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function writeCachedView(data) {
+    var id = data && (data.id || intakeId);
+    if (!id || !data || !Array.isArray(data.messages)) return;
+    try {
+      sessionStorage.setItem("brief-intake-view:" + id, JSON.stringify(data));
+    } catch (error) {}
+  }
+
+  var choicesOpenBeforeSend = false;
+  var replyAbort = null;
+  var replyHalted = false;
+
+  function lockComposer() {
+    choicesOpenBeforeSend = !choices.hidden;
+    choices.hidden = true;
+    composer.classList.remove("locked");
+    draft.disabled = true;
+    draft.placeholder = "请描述你的需求…";
+    send.disabled = false;
+    send.textContent = "停止";
+    cancelAnswer.hidden = true;
+    composer.classList.remove("asking");
+  }
+
+  function unlockComposer() {
+    var buttons = choices.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = false;
+    sending = false;
+    window.clearTimeout(slowTimer);
+    send.textContent = "发送";
+    if (choicesOpenBeforeSend) choices.hidden = false;
+    applyComposer(false, !choices.hidden);
+    focusDraft();
+  }
+
+  function parseSseChunk(buffer, onEvent) {
+    var parts = buffer.split("\n\n");
+    var rest = parts.pop() || "";
+    parts.forEach(function (block) {
+      if (!block.trim()) return;
+      var eventName = "message";
+      var dataLines = [];
+      block.split("\n").forEach(function (line) {
+        if (line.indexOf("event:") === 0) {
+          eventName = line.slice(6).trim();
+        } else if (line.indexOf("data:") === 0) {
+          dataLines.push(line.slice(5).trim());
+        }
+      });
+      if (!dataLines.length) return;
+      var raw = dataLines.join("\n");
+      var data = null;
+      try { data = JSON.parse(raw); } catch (error) { data = raw; }
+      onEvent(eventName, data);
+    });
+    return rest;
+  }
+
+  function showProjectName(named) {
+    var name = typeof named === "string" ? named.trim() : "";
+    if (!name || sample) return;
+    var heading = document.querySelector(".topbar .title");
+    if (heading) heading.textContent = "项目：" + name.slice(0, 40);
+    var cached = readCachedView(intakeId);
+    if (cached) {
+      cached.collected = cached.collected || {};
+      cached.collected.project_name = name;
+      writeCachedView(cached);
+    }
+  }
+
+  function applyStreamDone(data, pendingRow, streamedText) {
+    var lastAi = null;
+    (data.messages || []).forEach(function (item) {
+      if (item.role === "assistant") lastAi = item;
+    });
+    var finalText = visibleText(lastAi && lastAi.content);
+    var node = pendingRow ? pendingRow.querySelector(".bubble") : null;
+    if (node) {
+      if (!streamedText || streamedText !== finalText) {
+        node.textContent = finalText || "我没接住这句。";
+      }
+    }
+    if (pendingRow) {
+      pendingRow.classList.remove("pending");
+      pendingRow.removeAttribute("id");
+    }
+    choices.textContent = "";
+    var asking = data.ask && data.ask.options && data.ask.options.length;
+    choices.hidden = !asking;
+    if (asking) {
+      var hint = document.createElement("div");
+      hint.className = "hint";
+      hint.textContent = "请选择或输入您的答案：";
+      choices.appendChild(hint);
+      data.ask.options.forEach(function (option) {
+        if (option.label === "自己输入" || option.label === "拒绝回答" || option.label === "取消回答" || option.label === CANCEL_ANSWER) return;
+        choices.appendChild(optionButton(option.label, function (button) {
+          button.classList.add("picked");
+          submit(option.label);
+        }));
+      });
+    }
+    sending = false;
+    window.clearTimeout(slowTimer);
+    projectId = data.project_id || null;
+    var heading = document.querySelector(".topbar .title");
+    if (heading && !sample) {
+      var named = data.collected && data.collected.project_name;
+      var topic = named || (data.collected && data.collected.topic);
+      var firstUser = (data.messages || []).filter(function (item) {
+        return item.role === "user" && item.content;
+      })[0];
+      var name = topic || (firstUser && firstUser.content) || "";
+      if (name) heading.textContent = "项目：" + String(name).slice(0, 40);
+    }
+    var done = surveyDone(data);
+    send.textContent = "发送";
+    confirmBar.hidden = !done;
+    composer.hidden = done;
+    if (done) choices.hidden = true;
+    briefDone = !!done;
+    confirmResearch.textContent = "需求确认，开始检索资料";
+    paintCollected(data.collected);
+    applyComposer(false, !!asking && !done);
+    showSendNote("");
+    if (!done) focusDraft();
+    writeCachedView(data);
+    if (data.id) rememberIntake(data.id);
+    else if (intakeId) ProjectNav.stampProjectLinks(document, intakeId);
+    startFlowWatch();
+    updateNodeButtons();
+    maybeResumeResearch();
+    maybeResumeScript();
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  function stopReply() {
+    replyHalted = true;
+    if (replyAbort) replyAbort.abort();
+    if (!intakeId) return;
+    fetch("/api/v1/intakes/" + encodeURIComponent(intakeId) + "/stop", { method: "POST" }).catch(function () {});
+  }
+
+  async function submit(text) {
+    if (agentDown || sending) return;
+    var fromDraft = text == null;
+    var value = (fromDraft ? (directEntry ? typedDraft() : draft.value) : String(text || "")).trim();
+    if (!intakeId) {
+      showSendNote(
+        agentDown
+          ? "对话没建起来。请确认接口 8020 开着，再刷新页面。"
+          : "对话还在准备，请稍等再发。"
+      );
+      return;
+    }
+    if (!value) {
+      showSendNote(choices.hidden ? "先写一句再发送。" : "先点一项，或在下面直接输入。");
+      return;
+    }
+    var previous = draft.value;
+    sending = true;
+    replyHalted = false;
+    var controller = new AbortController();
+    replyAbort = controller;
+    showSendNote("");
+    draft.value = "";
+    captureSurface();
+    var userRow = bubble("user", value);
+    var pending = bubble("assistant", "思考中…");
+    pending.classList.add("pending");
+    pending.id = "pending-reply";
+    lockComposer();
+    slowTimer = window.setTimeout(function () {
+      var node = pending.querySelector(".bubble");
+      if (node && pending.classList.contains("pending")) {
+        node.textContent = "还在思考中，请稍等……";
+      }
+    }, 8000);
+    var streamed = "";
+    var started = false;
+    var finished = false;
+    function restoreStopped() {
+      if (finished) return;
+      finished = true;
+      userRow.remove();
+      pending.remove();
+      if (fromDraft) draft.value = previous;
+      unlockComposer();
+      captureSurface();
+      showSendNote("已停止");
+    }
+    function failStream(message) {
+      userRow.remove();
+      pending.remove();
+      if (fromDraft) draft.value = previous;
+      unlockComposer();
+      captureSurface();
+      fail(message);
+    }
+    try {
+      var response = await fetch("/api/v1/intakes/" + intakeId + "/messages/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+        body: JSON.stringify({ text: value }),
+        signal: controller.signal
+      });
+      if (!response.ok) {
+        var errBody = null;
+        try { errBody = await response.json(); } catch (error) { errBody = null; }
+        failStream(detailText(errBody));
+        return;
+      }
+      if (!response.body || !response.body.getReader) {
+        failStream("这个浏览器读不了流式回复。");
+        return;
+      }
+      var reader = response.body.getReader();
+      var decoder = new TextDecoder();
+      var buffer = "";
+      while (true) {
+        if (replyHalted) {
+          restoreStopped();
+          break;
+        }
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        buffer = parseSseChunk(buffer, function (eventName, data) {
+          if (eventName === "title") {
+            // 起名在 done 之后完成，服务端再推一个 title 事件。
+            showProjectName(data && data.project_name);
+            return;
+          }
+          if (finished) return;
+          if (eventName === "delta") {
+            var piece = data && typeof data.text === "string" ? data.text : "";
+            if (!piece) return;
+            var node = pending.querySelector(".bubble");
+            if (!started) {
+              started = true;
+              pending.classList.remove("pending");
+              if (node) node.textContent = "";
+              window.clearTimeout(slowTimer);
+            }
+            streamed += piece;
+            if (node) node.textContent = streamed;
+            chat.scrollTop = chat.scrollHeight;
+          } else if (eventName === "done") {
+            finished = true;
+            if (!started) {
+              render(data);
+            } else {
+              applyStreamDone(data, pending, streamed);
+            }
+          } else if (eventName === "error") {
+            finished = true;
+            failStream(detailText(data));
+          } else if (eventName === "stopped") {
+            restoreStopped();
+          }
+        });
+      }
+      if (!finished) {
+        if (replyHalted || controller.signal.aborted) restoreStopped();
+        else failStream("回复中断了，请再发一次。");
+      }
+    } catch (error) {
+      if (replyHalted || (error && error.name === "AbortError")) {
+        restoreStopped();
+        return;
+      }
+      if (!finished) {
+        failStream("智能体连不上。请确认接口在本机 8020 端口开着。");
+      }
+    } finally {
+      if (replyAbort === controller) replyAbort = null;
+    }
+  }
+
+  continueTalk.addEventListener("click", async function () {
+    if (sending || !intakeId || continueTalk.disabled) return;
+    sending = true;
+    setNodeEnabled(continueTalk, false);
+    setNodeEnabled(confirmResearch, false);
+    showSendNote("");
+    try {
+      var response = await fetch("/api/v1/intakes/" + intakeId + "/reopen", { method: "POST" });
+      var data = await response.json();
+      if (!response.ok) {
+        sending = false;
+        updateNodeButtons();
+        fail(detailText(data));
+        return;
+      }
+      render(data);
+    } catch (error) {
+      sending = false;
+      updateNodeButtons();
+      fail("智能体连不上。请确认接口在本机 8020 端口开着。");
+    }
+  });
+  confirmResearch.addEventListener("click", function () {
+    if (confirmResearch.disabled) return;
+    if (!projectId) {
+      showSendNote("项目还没建好，不能开始检索。");
+      return;
+    }
+    showPanel("research");
+    beginResearch();
+    updateNodeButtons();
+  });
+  send.addEventListener("click", function () {
+    if (sending) {
+      stopReply();
+      return;
+    }
+    submit();
+  });
+  cancelAnswer.addEventListener("click", function () {
+    if (sending || cancelAnswer.hidden) return;
+    submit(CANCEL_ANSWER);
+  });
+  draft.addEventListener("beforeinput", function (event) {
+    if (!directEntry || draft.disabled) return;
+    var min = DIRECT_PREFIX.length;
+    var start = draft.selectionStart;
+    var end = draft.selectionEnd;
+    if (start == null || end == null) return;
+    var type = event.inputType || "";
+    if (start === min && end === min && type.indexOf("delete") === 0 && type.indexOf("Forward") < 0) {
+      event.preventDefault();
+      return;
+    }
+    if (start >= min) return;
+    if (type === "insertFromPaste") {
+      event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    var insert = type.indexOf("insert") === 0 ? (event.data || "") : "";
+    var kept = end <= min ? draft.value.slice(min) : draft.value.slice(end);
+    draft.value = DIRECT_PREFIX + insert + kept;
+    var caret = min + insert.length;
+    draft.setSelectionRange(caret, caret);
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  draft.addEventListener("paste", function (event) {
+    if (!directEntry || draft.disabled) return;
+    var min = DIRECT_PREFIX.length;
+    var start = draft.selectionStart;
+    var end = draft.selectionEnd;
+    if (start == null || start >= min) return;
+    event.preventDefault();
+    var text = event.clipboardData ? event.clipboardData.getData("text") : "";
+    var kept = end <= min ? draft.value.slice(min) : draft.value.slice(end);
+    draft.value = DIRECT_PREFIX + text + kept;
+    var caret = min + text.length;
+    draft.setSelectionRange(caret, caret);
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  draft.addEventListener("input", function () {
+    if (directEntry && !draft.disabled) {
+      if (draft.value.indexOf(DIRECT_PREFIX) !== 0) {
+        draft.value = DIRECT_PREFIX + lastTyped;
+        draft.setSelectionRange(DIRECT_PREFIX.length, DIRECT_PREFIX.length);
+      } else {
+        lastTyped = draft.value.slice(DIRECT_PREFIX.length);
+      }
+    }
+    showSendNote("");
+    captureSurface();
+  });
+  draft.addEventListener("compositionstart", function () { composingDraft = true; });
+  draft.addEventListener("compositionend", function () {
+    composingDraft = false;
+    if (!directEntry) return;
+    if (draft.value.indexOf(DIRECT_PREFIX) !== 0) {
+      draft.value = DIRECT_PREFIX + lastTyped;
+      draft.setSelectionRange(DIRECT_PREFIX.length, DIRECT_PREFIX.length);
+    } else {
+      lastTyped = typedDraft();
+    }
+    clampDirectCaret();
+  });
+  document.addEventListener("selectionchange", function () {
+    clampDirectCaret();
+  });
+  document.getElementById("panel-research").addEventListener("click", function (event) {
+    var box = event.target.closest(".cb");
+    if (!box) return;
+    box.classList.toggle("on");
+    captureSurface();
+  });
+  document.getElementById("research-submit").addEventListener("click", function (event) {
+    event.preventDefault();
+    var button = document.getElementById("research-submit");
+    if (!button || button.disabled) return;
+    if (sample) {
+      showPanel("script");
+      updateNodeButtons();
+      return;
+    }
+    submitResearchSelection(false).catch(function () {
+      setScriptStatus("提交失败，请稍后重试。", false);
+    });
+  });
+  document.getElementById("script-regen").addEventListener("click", function () {
+    var button = document.getElementById("script-regen");
+    if (!button || button.disabled || sample) return;
+    submitResearchSelection(true).catch(function () {
+      setScriptStatus("重新生成失败，请稍后重试。", false);
+    });
+  });
+  document.getElementById("script-confirm").addEventListener("click", function () {
+    var button = document.getElementById("script-confirm");
+    if (!button || button.disabled) return;
+    if (sample) {
+      updateNodeButtons();
+      return;
+    }
+    startStoryboardFromScript();
+  });
+  document.getElementById("panel-script").addEventListener("input", captureSurface);
+  document.getElementById("panel-work").addEventListener("input", captureSurface);
+  draft.addEventListener("keydown", function (event) {
+    if (prefixLocked()) {
+      var min = DIRECT_PREFIX.length;
+      var start = draft.selectionStart;
+      var end = draft.selectionEnd;
+      if (event.key === "Home") {
+        event.preventDefault();
+        if (event.shiftKey) draft.setSelectionRange(min, Math.max(end, min));
+        else draft.setSelectionRange(min, min);
+        return;
+      }
+      if ((event.key === "a" || event.key === "A") && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        draft.setSelectionRange(min, draft.value.length);
+        return;
+      }
+      if ((event.key === "ArrowLeft" || event.key === "Backspace") && start <= min && end <= min) {
+        event.preventDefault();
+        return;
+      }
+    }
+    if (event.key !== "Enter" || event.shiftKey) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    submit();
+  });
+
+  if (sample) {
+    var title = document.querySelector(".topbar .title");
+    if (title) title.textContent = "项目：韩愈在潮州那8个月发生了什么？";
+    bubble("assistant", "这是演示项目「韩愈在潮州那8个月发生了什么？」。资料、口播稿和分镜是准备好的案例，可以直接改。刷新还在；关掉这个页面再开，会回到案例原文。");
+    composer.classList.add("locked");
+    draft.disabled = true;
+    send.disabled = true;
+    draft.placeholder = "演示项目不从这里重新收集需求";
+    flow.known = true;
+    linkSampleCites();
+    // 来自库里 ready 会话 f1e0ac1d…：主题韩愈、贬潮州、儿童受众，与右侧韩愈资料一致。
+    setReqText("req-topic", "韩愈");
+    setReqText("req-objective", "让小朋友看完明白韩愈被贬到潮州之后没有停下");
+    setReqText("req-audience", "儿童");
+    setReqText("req-duration", "60 秒");
+    setReqText("req-style", "给孩子的干净画面：角色少、一句一个信息，把「韩愈」讲成一件事");
+    updateNodeButtons();
+  }
+  var reloaded = false;
+  try {
+    var navEntry = performance.getEntriesByType("navigation")[0];
+    reloaded = !!(navEntry && navEntry.type === "reload");
+  } catch (error) {}
+  if (!sample && !intakeId && !reloaded) {
+    try { sessionStorage.removeItem("project-surface:pending"); } catch (error) {}
+  }
+  applySurface(readSurface());
+  refreshCiteLinks();
+  updateNodeButtons();
+  window.captureProjectSurface = captureSurface;
+  window.updateNodeButtonsNow = updateNodeButtons;
+  window.refreshFlowNow = refreshFlow;
+  window.projectMediaContext = {
+    get projectId() { return projectId; },
+    get shotNumber() {
+      if (!liveShots.length) return 0;
+      var shot = liveShots[liveShotIndex] || {};
+      return shot.shot_number || liveShotIndex + 1;
+    },
+    get shots() { return flow.shots || []; },
+    get compositionAssetId() { return flow.compositionAssetId; },
+    get compositionStatus() { return flow.compositionStatus; }
+  };
+
+  var intakeStarted = false;
+  function startIntake() {
+    if (intakeStarted) return;
+    intakeStarted = true;
+    if (intakeId) rememberIntake(intakeId);
+    var cachedView = readCachedView(intakeId);
+    if (cachedView) render(cachedView);
+
+    (async function openIntake() {
+      try {
+        if (!intakeId) {
+          var created = await fetch("/api/v1/intakes", { method: "POST" });
+          var data = null;
+          try { data = await created.json(); } catch (error) { data = null; }
+          if (!created.ok) {
+            var createFail = created.status === 502
+              ? "接口 8020 没开，新建项目开始不了。请先启动 API。"
+              : (detailText(data) || "新建项目没有开始。");
+            fail(createFail);
+            noteAgentDown(createFail);
+            return;
+          }
+          render(data);
+          return;
+        }
+        var existing = await fetch("/api/v1/intakes/" + intakeId);
+        var saved = await existing.json();
+        if (!existing.ok) {
+          if (!cachedView) fail("这场对话不存在。");
+          else showSendNote("这场对话暂时读不到。下面仍是离开前的对话。");
+          return;
+        }
+        render(saved);
+      } catch (error) {
+        if (cachedView) {
+          showSendNote("智能体连不上。下面仍是离开前的对话。");
+          noteAgentDown("智能体连不上。下面仍是离开前的对话。");
+          return;
+        }
+        fail("智能体连不上。请确认接口在本机 8020 端口开着。");
+      }
+    })();
+  }
+
+  var researchTimer = 0;
+
+  function httpUrl(value) {
+    var url = String(value || "").trim();
+    return /^https?:\/\//i.test(url) ? url : "";
+  }
+
+  function latestArtifact(artifacts, type) {
+    return (artifacts || []).filter(function (item) {
+      return item.artifact_type === type && item.status !== "superseded";
+    }).pop() || null;
+  }
+
+  function scriptConfirmedKey() {
+    return projectId ? "script-confirmed:" + projectId : "";
+  }
+
+  function scriptConfirmedLocally() {
+    var key = scriptConfirmedKey();
+    if (!key) return false;
+    try { return sessionStorage.getItem(key) === "1"; } catch (error) { return false; }
+  }
+
+  function markScriptConfirmed() {
+    var key = scriptConfirmedKey();
+    if (!key) return;
+    try { sessionStorage.setItem(key, "1"); } catch (error) {}
+  }
+
+  function clearScriptConfirmed() {
+    var key = scriptConfirmedKey();
+    if (!key) return;
+    try { sessionStorage.removeItem(key); } catch (error) {}
+  }
+
+  function absorbProgress(data) {
+    if (!data || typeof data !== "object") return;
+    var run = data.workflow_run || null;
+    flow.known = true;
+    flow.hasRun = !!run;
+    flow.stage = String((run && run.current_stage) || data.current_stage || "");
+    flow.runStatus = String((run && run.status) || "");
+    var research = latestArtifact(data.artifacts, "research");
+    var rc = (research && research.content_json) || {};
+    flow.hasResearchArtifact = !!research;
+    flow.researchSources = Array.isArray(rc.sources) ? rc.sources : [];
+    flow.selectedSources = Array.isArray(rc.selected_sources) ? rc.selected_sources : [];
+    flow.hasScript = !!latestArtifact(data.artifacts, "script");
+    flow.hasStoryboard = !!latestArtifact(data.artifacts, "storyboard") || ((data.shots || []).length > 0);
+    flow.shots = Array.isArray(data.shots) ? data.shots : [];
+    flow.compositionStatus = String(data.composition_status || "idle");
+    flow.compositionAssetId = data.composition_asset_id || null;
+    if (!sample) syncLiveStoryboard(data);
+    paintCollected(data.collected);
+    refreshCiteLinks();
+    updateNodeButtons();
+  }
+
+  // 左侧只展示 intake_sessions.collected 里记下的五项，不再生成 creative_brief。
+  function setReqText(id, text) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = text;
+  }
+
+  function durationLabel(seconds) {
+    if (seconds === null || seconds === undefined || seconds === "") return "—";
+    var n = Number(seconds);
+    if (!isFinite(n) || n <= 0) return "—";
+    return String(n).replace(/\.0$/, "") + " 秒";
+  }
+
+  function paintCollected(collected) {
+    if (sample || !collected || typeof collected !== "object") return;
+    var topic = String(collected.topic || "").trim();
+    var objective = collected.objective_deferred && !collected.objective
+      ? "待根据参考材料决定"
+      : String(collected.objective || "").trim();
+    var audience = collected.audience
+      ? String(collected.audience)
+      : (collected.audience_unspecified ? "未指定" : "");
+    var style = String(collected.visual_style || "").trim();
+    if (!topic && !objective && !audience && !style && !collected.duration_seconds) return;
+    setReqText("req-topic", topic || "—");
+    setReqText("req-objective", objective || "—");
+    setReqText("req-audience", audience || "—");
+    setReqText("req-duration", durationLabel(collected.duration_seconds));
+    setReqText("req-style", style || "—");
+  }
+
+  function refreshFlow() {
+    if (sample || !projectId || flowInFlight) return Promise.resolve();
+    flowInFlight = true;
+    return fetch("/api/v1/projects/" + projectId + "/progress").then(function (response) {
+      if (!response.ok) return null;
+      return response.json();
+    }).then(function (data) {
+      if (data) absorbProgress(data);
+      else if (!flow.known) {
+        // 进度读不到：需求按钮按本页是否已开始检索判断，避免一直灰着
+        flow.known = true;
+        updateNodeButtons();
+      }
+    }).catch(function () {
+      if (!flow.known) {
+        flow.known = true;
+        updateNodeButtons();
+      }
+    }).then(function () {
+      flowInFlight = false;
+    });
+  }
+
+  function startFlowWatch() {
+    if (sample || !projectId || flowTimer) return;
+    refreshFlow();
+    flowTimer = window.setInterval(refreshFlow, 2000);
+  }
+
+  // 阶段先后：需求 → 资料检索 → 口播稿 → 分镜设计
+  var RESEARCH_RUNNING_STAGES = ["create_or_load_context", "understand_brief", "research"];
+  var AFTER_RESEARCH_STAGES = ["await_research_review"];
+  var SCRIPT_RUNNING_STAGES = ["story", "script"];
+  var SCRIPT_REVIEW_STAGES = ["await_script_review"];
+
+  function stageRank(stage) {
+    if (!stage) return 0;
+    if (RESEARCH_RUNNING_STAGES.indexOf(stage) !== -1) return 1;
+    if (AFTER_RESEARCH_STAGES.indexOf(stage) !== -1) return 2;
+    if (SCRIPT_RUNNING_STAGES.indexOf(stage) !== -1) return 3;
+    if (SCRIPT_REVIEW_STAGES.indexOf(stage) !== -1) return 4;
+    return 5; // dialogue、storyboard、await_content_review 以及之后的镜头、合成阶段
+  }
+
+  function setNodeEnabled(button, enabled) {
+    if (!button) return;
+    button.disabled = !enabled;
+    if (enabled) button.removeAttribute("aria-disabled");
+    else button.setAttribute("aria-disabled", "true");
+  }
+
+  function nodeStates() {
+    var rank = stageRank(flow.stage);
+    var researchItems = document.querySelectorAll("#panel-research .list .item").length;
+    var hasResearchResult = flow.hasResearchArtifact || researchItems > 0;
+    var scriptSegments = document.querySelectorAll("#script-segments .ta").length;
+    var hasScriptResult = flow.hasScript || (scriptSegments > 0 && !document.querySelector("#script-status.waiting"));
+    var scriptConfirmed = scriptConfirmedLocally();
+
+    // 需求：需求整理完、等用户确认 → 蓝；已经开始检索（有工作流运行）→ 已结束，灰
+    var brief = briefDone && flow.known && !flow.hasRun && !researchStarted;
+
+    // 资料检索：有资料列表、停在 await_research_review 等勾选 → 蓝；检索中 → 灰；已提交写口播稿 → 灰
+    var research = hasResearchResult && researchItems > 0 && (
+      rank === 2 ||
+      // 进度里没写阶段，但资料已经出来、口播稿还没开始
+      (flow.known && rank === 0 && !flow.hasScript && !scriptLive)
+    );
+
+    // 口播稿：写好、停在 await_script_review 等确认 → 蓝；正在写 → 灰；已确认进入分镜 → 灰
+    // 分镜生成失败时，允许再点一次「确认，进行分镜设计」重试
+    var storyboardFailed = flow.runStatus === "failed" && flow.stage.indexOf("storyboard") !== -1 && !flow.hasStoryboard;
+    var script = hasScriptResult && ((rank === 4 && !scriptConfirmed) || storyboardFailed);
+
+    // 分镜设计：有分镜、等合成 → 蓝；还没有分镜 → 灰；已合成 → 灰
+    var composed = flow.compositionStatus === "composed" || flow.runStatus === "composed";
+    // 合成门槛与后端 compose_if_ready 一致：每镜 approved，声音 ready|skipped。
+    var shots = flow.shots || [];
+    var allApproved = shots.length > 0 && shots.every(function (s) {
+      return s.status === "approved" && s.approved_video_asset_id;
+    });
+    var audioAllReady = shots.every(function (s) {
+      return s.audio_status === "ready" || s.audio_status === "skipped";
+    });
+    var work = allApproved && audioAllReady && !composed;
+
+    if (sample) {
+      research = researchItems > 0;
+      script = true;
+      work = true;
+      brief = false;
+    }
+    return { brief: brief, research: research, script: script, work: work, composed: composed };
+  }
+
+  function updateNodeButtons() {
+    var state = nodeStates();
+    setNodeEnabled(continueTalk, state.brief);
+    setNodeEnabled(confirmResearch, state.brief);
+    setNodeEnabled(document.getElementById("research-submit"), state.research);
+    setNodeEnabled(document.getElementById("script-confirm"), state.script);
+    setNodeEnabled(document.getElementById("script-regen"), state.script);
+    var composeBtn = document.getElementById("compose-video");
+    // 已合成：同一颗按钮变身为「播放成片」，不再新增按钮。
+    if (state.composed) {
+      composeBtn.textContent = "▶ 播放成片";
+      composeBtn.disabled = false;
+      composeBtn.classList.remove("node-action");
+      composeBtn.classList.add("play-final");
+      composeBtn.title = "在镜头画面区播放成片";
+      var composeBoxDone = composeBtn.closest(".compose");
+      var bottomDone = composeBoxDone && composeBoxDone.closest(".bottom");
+      if (composeBoxDone) composeBoxDone.classList.remove("collapsed");
+      if (bottomDone) bottomDone.classList.remove("compose-collapsed");
+      return;
+    }
+    composeBtn.textContent = "合成视频";
+    composeBtn.classList.remove("play-final");
+    composeBtn.classList.add("node-action");
+    setNodeEnabled(composeBtn, state.work);
+    // 合成条件未满足：灰化并折叠成小胶囊，不占满整列。
+    var composeBox = composeBtn && composeBtn.closest(".compose");
+    var bottom = composeBox && composeBox.closest(".bottom");
+    if (composeBox) composeBox.classList.toggle("collapsed", !state.work);
+    if (bottom) bottom.classList.toggle("compose-collapsed", !state.work);
+    if (composeBtn) {
+      composeBtn.title = state.work
+        ? ""
+        : "镜头全部通过审核、每镜声音齐套后才可合成";
+    }
+  }
+
+  // ===== 口播稿依据链接 =====
+  function researchItemByIndex(index) {
+    var items = document.querySelectorAll("#panel-research .list .item");
+    for (var i = 0; i < items.length; i++) {
+      var marked = Number(items[i].getAttribute("data-source-index"));
+      if (marked === index) return items[i];
+    }
+    return items[index - 1] || null;
+  }
+
+  function citeUrlFor(index) {
+    var i;
+    for (i = 0; i < flow.selectedSources.length; i++) {
+      var picked = flow.selectedSources[i] || {};
+      if (Number(picked.index) === index) {
+        var pickedUrl = httpUrl(picked.url);
+        if (pickedUrl) return pickedUrl;
+      }
+    }
+    var source = flow.researchSources[index - 1];
+    if (source) {
+      var sourceUrl = httpUrl(source.url);
+      if (sourceUrl) return sourceUrl;
+    }
+    var item = researchItemByIndex(index);
+    var link = item && item.querySelector(".src a[href]");
+    return link ? httpUrl(link.getAttribute("href")) : "";
+  }
+
+  function fillCite(cite, index, title, labelIndex) {
+    // 显示的「材料N」保持原文写法；index 是用来找那条资料的编号
+    var label = "材料" + (labelIndex || index) + "：《" + title + "》";
+    var url = citeUrlFor(index);
+    var node;
+    if (url) {
+      node = document.createElement("a");
+      node.href = url;
+      node.target = "_blank";
+      node.rel = "noopener noreferrer";
+      node.title = "在新窗口打开原文";
+    } else {
+      // 没有可用原文链接：点了切到资料检索页，并滚到对应那条资料
+      node = document.createElement("button");
+      node.type = "button";
+      node.title = "到资料检索页查看这条资料";
+    }
+    node.className = "cite-link";
+    node.setAttribute("data-cite-index", String(index));
+    node.textContent = label;
+    cite.textContent = "";
+    cite.appendChild(document.createTextNode("依据："));
+    cite.appendChild(node);
+    cite.setAttribute("data-cite-index", String(index));
+    cite.setAttribute("data-cite-title", title);
+    cite.setAttribute("data-cite-label-index", String(labelIndex || index));
+  }
+
+  // 从会话里恢复的旧口播稿，依据还是纯文字：补上可定位的编号，再做成链接
+  function adoptRestoredCites() {
+    var cites = document.querySelectorAll("#script-segments .cite:not([data-cite-index])");
+    for (var i = 0; i < cites.length; i++) {
+      var match = (cites[i].textContent || "").match(/^依据：材料(\d+)：《([\s\S]*)》\s*$/);
+      if (!match) continue;
+      cites[i].setAttribute("data-cite-index", match[1]);
+      cites[i].setAttribute("data-cite-title", match[2]);
+    }
+  }
+
+  function refreshCiteLinks() {
+    adoptRestoredCites();
+    var cites = document.querySelectorAll("#panel-script .cite[data-cite-index]");
+    for (var i = 0; i < cites.length; i++) {
+      var cite = cites[i];
+      var index = Number(cite.getAttribute("data-cite-index")) || 1;
+      var title = cite.getAttribute("data-cite-title") || "未命名";
+      var labelIndex = Number(cite.getAttribute("data-cite-label-index")) || index;
+      var current = cite.querySelector(".cite-link");
+      var url = citeUrlFor(index);
+      var isAnchor = current && current.tagName === "A";
+      if (current && ((url && isAnchor && current.getAttribute("href") === url) || (!url && !isAnchor))) continue;
+      fillCite(cite, index, title, labelIndex);
+    }
+  }
+
+  function jumpToResearchSource(index) {
+    showPanel("research");
+    var item = researchItemByIndex(index);
+    if (!item) return;
+    if (item.scrollIntoView) item.scrollIntoView({ block: "center", behavior: "smooth" });
+    item.classList.add("cite-target");
+    window.setTimeout(function () { item.classList.remove("cite-target"); }, 2200);
+  }
+
+  // 演示样例（韩愈）的依据：只在样例资料里能按标题对上、且那条有真实来源链接时才做成外链；对不上就不做链接，也不编造网址。
+  function linkSampleCites() {
+    if (!sample) return;
+    var cites = document.querySelectorAll("#panel-script .sample-script .cite");
+    var items = document.querySelectorAll("#panel-research .list .item");
+    for (var i = 0; i < cites.length; i++) {
+      var cite = cites[i];
+      if (cite.querySelector(".cite-link")) continue;
+      var match = (cite.textContent || "").match(/^依据：材料(\d+)：《([\s\S]*)》\s*$/);
+      if (!match) continue;
+      var wanted = match[2].replace(/[《》\s]/g, "");
+      var foundIndex = 0;
+      for (var k = 0; k < items.length; k++) {
+        var heading = items[k].querySelector("h3");
+        var text = (heading ? heading.textContent : "").replace(/^资料\d+：/, "").replace(/[《》\s]/g, "");
+        if (wanted && text.indexOf(wanted) !== -1 && items[k].querySelector(".src a[href]")) {
+          foundIndex = Number(items[k].getAttribute("data-source-index")) || (k + 1);
+          break;
+        }
+      }
+      if (!foundIndex) continue;
+      fillCite(cite, foundIndex, match[2], Number(match[1]) || foundIndex);
+    }
+  }
+
+  document.getElementById("panel-script").addEventListener("click", function (event) {
+    var link = event.target.closest(".cite .cite-link");
+    if (!link || link.tagName === "A") return;
+    event.preventDefault();
+    jumpToResearchSource(Number(link.getAttribute("data-cite-index")) || 1);
+  });
+
+  function sourceCard(source, index) {
+    var item = document.createElement("div");
+    item.className = "item";
+    item.setAttribute("data-source-index", String(index + 1));
+    var box = document.createElement("div");
+    box.className = "cb on";
+    var body = document.createElement("div");
+    var heading = document.createElement("h3");
+    heading.textContent = "资料" + (index + 1) + "：" + (source.title || "未命名");
+    var detail = document.createElement("p");
+    detail.textContent = "详细内容：" + (source.snippet || source.title || "");
+    body.appendChild(heading);
+    body.appendChild(detail);
+    var url = httpUrl(source.url);
+    if (url) {
+      var from = document.createElement("p");
+      from.className = "src";
+      from.appendChild(document.createTextNode("来源："));
+      var link = document.createElement("a");
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = source.title || "未命名资料";
+      from.appendChild(link);
+      body.appendChild(from);
+    }
+    item.appendChild(box);
+    item.appendChild(body);
+    return item;
+  }
+
+  function showWaiting(lead, text) {
+    lead.classList.add("waiting");
+    if (lead.getAttribute("data-live") === text && lead.querySelector(".dots")) return;
+    lead.setAttribute("data-live", text);
+    lead.textContent = "";
+    var words = document.createElement("span");
+    words.className = "live-text";
+    words.textContent = text;
+    var dots = document.createElement("span");
+    dots.className = "dots";
+    dots.setAttribute("aria-hidden", "true");
+    lead.appendChild(words);
+    lead.appendChild(dots);
+  }
+
+  function showPlain(lead, text) {
+    lead.classList.remove("waiting");
+    lead.removeAttribute("data-live");
+    lead.textContent = text;
+  }
+
+  function researchInterrupted(run) {
+    if (!run || run.status !== "failed") return false;
+    var stage = run.current_stage || "";
+    var duringSearch = stage === "create_or_load_context" || stage === "understand_brief" || stage === "research";
+    return duringSearch && String(run.last_error || "").indexOf("中断") !== -1;
+  }
+
+  function showSources(list, lead, sources) {
+    // 定稿替换整页时保留用户在预览阶段取消勾选的来源
+    var unchecked = {};
+    Array.prototype.slice.call(list.querySelectorAll(".item")).forEach(function (item) {
+      var cb = item.querySelector(".cb");
+      var u = item.getAttribute("data-url");
+      if (cb && !cb.classList.contains("on") && u) unchecked[u] = true;
+    });
+    list.textContent = "";
+    if (!sources.length) {
+      showPlain(lead, "检索结束了，但没有可用的资料。");
+      captureSurface();
+      return;
+    }
+    showPlain(lead, "检索到 " + sources.length + " 条，请选择采纳的部分：");
+    sources.forEach(function (source, index) {
+      var card = sourceCard(source, index);
+      card.setAttribute("data-url", source.url || "");
+      if (source.url && unchecked[source.url]) {
+        card.querySelector(".cb").classList.remove("on");
+      }
+      list.appendChild(card);
+    });
+    updateNodeButtons();
+    captureSurface();
+  }
+
+  // 边搜边显示：只增不整页刷，被去重/抛弃的来源随预览撤下，勾选状态保留。
+  function paintLiveSources(list, lead, sources, text) {
+    if (!Array.isArray(sources)) return;
+    var byUrl = {};
+    sources.forEach(function (source) {
+      if (source.url) byUrl[source.url] = source;
+    });
+    Array.prototype.slice.call(list.querySelectorAll(".item")).forEach(function (item) {
+      var u = item.getAttribute("data-url");
+      if (u && !byUrl[u]) item.remove();
+    });
+    var existing = {};
+    Array.prototype.slice.call(list.querySelectorAll(".item")).forEach(function (item) {
+      existing[item.getAttribute("data-url")] = true;
+    });
+    sources.forEach(function (source, index) {
+      if (!source.url || existing[source.url]) return;
+      var card = sourceCard(source, index);
+      card.setAttribute("data-url", source.url);
+      list.appendChild(card);
+    });
+    var items = list.querySelectorAll(".item");
+    for (var i = 0; i < items.length; i++) {
+      var heading = items[i].querySelector("h3");
+      if (!heading) continue;
+      var title = (heading.textContent || "").replace(/^资料\d+：/, "");
+      heading.textContent = "资料" + (i + 1) + "：" + title;
+      items[i].setAttribute("data-source-index", String(i + 1));
+    }
+    showWaiting(lead, items.length
+      ? (text || "正在检索资料") + "，已找到 " + items.length + " 条，可先浏览"
+      : (text || "正在检索资料"));
+  }
+
+  async function readResearch() {
+    var progress = await fetch("/api/v1/projects/" + projectId + "/progress");
+    var data = await progress.json();
+    if (!progress.ok) {
+      return { error: typeof data.detail === "string" ? data.detail : "检索状态读不到。" };
+    }
+    absorbProgress(data);
+    var run = data.workflow_run;
+    var found = (data.artifacts || []).filter(function (item) {
+      return item.artifact_type === "research";
+    }).pop();
+    if (found) return { sources: (found.content_json || {}).sources || [] };
+    if (researchInterrupted(run)) {
+      return { interrupted: true, error: run.last_error || "检索进程已中断" };
+    }
+    if (run && run.status === "failed") {
+      return { error: "检索失败：" + (run.last_error || "没有写明原因") };
+    }
+    var notes = (data.events || []).filter(function (item) {
+      return item.event_type === "research_note" && run && item.workflow_run_id === run.id;
+    });
+    var text = "正在检索资料";
+    var preview = null;
+    if (notes.length) {
+      var payload = notes[notes.length - 1].payload_json || {};
+      if (payload.text) text = payload.text;
+      // 取最近一条带预览的事件：边搜边给用户看，定稿后再整体替换
+      for (var i = notes.length - 1; i >= 0; i--) {
+        var pl = (notes[i].payload_json || {}).preview;
+        if (Array.isArray(pl)) { preview = pl; break; }
+      }
+    }
+    return { pending: true, text: text, preview: preview };
+  }
+
+  function linkSourceLine(line) {
+    if (line.querySelector("a[href]")) return;
+    var text = line.textContent || "";
+    var match = text.match(/https?:\/\/\S+/);
+    if (!match) return;
+    var label = text.slice(0, match.index).replace(/^来源：/, "").replace(/[\s　]+$/, "");
+    line.textContent = "";
+    line.appendChild(document.createTextNode("来源："));
+    var link = document.createElement("a");
+    link.href = match[0];
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = label || "未命名资料";
+    line.appendChild(link);
+  }
+
+  function maybeResumeResearch() {
+    if (sample || researchStarted || !projectId) return;
+    var list = document.querySelector("#panel-research .list");
+    if (!list) return;
+    if (researchLive && list.querySelector(".item")) {
+      document.documentElement.classList.add("has-research");
+      var lines = list.querySelectorAll(".src");
+      for (var i = 0; i < lines.length; i++) linkSourceLine(lines[i]);
+      captureSurface();
+      return;
+    }
+    (async function () {
+      try {
+        var result = await readResearch();
+        if (result.sources) {
+          researchLive = true;
+          researchStarted = true;
+          document.documentElement.classList.add("has-research");
+          var lead = document.querySelector("#panel-research .lead");
+          showSources(list, lead, result.sources);
+          return;
+        }
+        // 需求整理完不自动开始检索。只有用户点「需求确认，开始检索资料」才开始。
+        // 检索已经在跑时（点过确认后刷新），只接着显示进度，不发开始请求。
+        if (researchAlreadyRunning()) followResearchProgress();
+      } catch (error) {}
+    })();
+  }
+
+  function researchAlreadyRunning() {
+    if (flow.runStatus !== "running") return false;
+    var stage = flow.stage || "";
+    return stage === "create_or_load_context" || stage === "understand_brief" || stage === "research";
+  }
+
+  function followResearchProgress() {
+    if (sample || researchStarted || !projectId) return;
+    var lead = document.querySelector("#panel-research .lead");
+    var list = document.querySelector("#panel-research .list");
+    if (!lead || !list) return;
+    researchStarted = true;
+    researchLive = true;
+    document.documentElement.classList.add("has-research");
+    window.clearInterval(researchTimer);
+    async function tick() {
+      var result = await readResearch();
+      if (result.sources) {
+        showSources(list, lead, result.sources);
+        return true;
+      }
+      if (result.interrupted) {
+        showPlain(lead, "检索中断了：" + result.error);
+        return true;
+      }
+      if (result.error) {
+        showPlain(lead, result.error);
+        return true;
+      }
+      if (result.preview) {
+        paintLiveSources(list, lead, result.preview, result.text);
+        return false;
+      }
+      showWaiting(lead, result.text || "正在检索资料");
+      return false;
+    }
+    (async function () {
+      try {
+        if (await tick()) return;
+        researchTimer = window.setInterval(async function () {
+          try {
+            if (await tick()) window.clearInterval(researchTimer);
+          } catch (error) {
+            showWaiting(lead, "接口暂时连不上，仍在等");
+          }
+        }, 1000);
+      } catch (error) {}
+    })();
+  }
+  function beginResearch() {
+    if (sample || researchStarted) return;
+    var lead = document.querySelector("#panel-research .lead");
+    var list = document.querySelector("#panel-research .list");
+    if (!lead || !list || !projectId) return;
+    researchStarted = true;
+    researchLive = true;
+    document.documentElement.classList.add("has-research");
+    window.clearInterval(researchTimer);
+    list.textContent = "";
+    showWaiting(lead, "正在检索资料");
+    updateNodeButtons();
+    var interruptTries = 0;
+
+    async function tick() {
+      var result = await readResearch();
+      if (result.interrupted) {
+        if (interruptTries >= 1) {
+          showPlain(lead, "检索中断了：" + result.error);
+          return true;
+        }
+        interruptTries += 1;
+        showWaiting(lead, "检索中断了，正在重新开始");
+        var again = await fetch("/api/v1/projects/" + projectId + "/research", { method: "POST" });
+        if (!again.ok) {
+          var againErr = await again.json();
+          showPlain(lead, typeof againErr.detail === "string" ? againErr.detail : "检索没有重新开始。");
+          return true;
+        }
+        return false;
+      }
+      if (result.error) {
+        showPlain(lead, result.error);
+        return true;
+      }
+      if (result.pending) {
+        if (result.preview) {
+          paintLiveSources(list, lead, result.preview, result.text);
+        } else {
+          showWaiting(lead, result.text || "正在检索资料");
+        }
+        return false;
+      }
+      showSources(list, lead, result.sources);
+      return true;
+    }
+
+    (async function start() {
+      try {
+        var started = await fetch("/api/v1/projects/" + projectId + "/research", { method: "POST" });
+        if (!started.ok) {
+          var err = await started.json();
+          showPlain(lead, typeof err.detail === "string" ? err.detail : "检索没有开始。");
+          return;
+        }
+        if (await tick()) return;
+        researchTimer = window.setInterval(async function () {
+          try {
+            if (await tick()) window.clearInterval(researchTimer);
+          } catch (error) {
+            showWaiting(lead, "接口暂时连不上，仍在等");
+          }
+        }, 1000);
+      } catch (error) {
+        showPlain(lead, "检索没有连上。请确认接口在本机 8020 端口开着。");
+      }
+    })();
+  }
+
+
+  function chineseOrdinal(n) {
+    var map = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+    n = Number(n) || 0;
+    if (n <= 10) return map[n] || String(n);
+    if (n < 20) return "十" + (n === 10 ? "" : map[n - 10]);
+    return String(n);
+  }
+
+  function collectSelectedSources() {
+    var items = document.querySelectorAll("#panel-research .list .item");
+    var selected = [];
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var cb = item.querySelector(".cb");
+      if (!cb || !cb.classList.contains("on")) continue;
+      var heading = item.querySelector("h3");
+      var detail = null;
+      var paragraphs = item.querySelectorAll("p");
+      for (var p = 0; p < paragraphs.length; p++) {
+        if (!paragraphs[p].classList.contains("src")) {
+          detail = paragraphs[p];
+          break;
+        }
+      }
+      var link = item.querySelector(".src a");
+      var title = heading ? heading.textContent || "" : "";
+      title = title.replace(/^资料\d+：/, "").trim() || "未命名资料";
+      var snippet = detail ? detail.textContent || "" : "";
+      snippet = snippet.replace(/^详细内容：/, "").trim();
+      selected.push({
+        index: i + 1,
+        title: title,
+        snippet: snippet,
+        url: link && link.href ? link.href : ""
+      });
+    }
+    return selected;
+  }
+
+  function setScriptStatus(text, waiting) {
+    var node = document.getElementById("script-status");
+    if (!node) return;
+    if (waiting) {
+      node.classList.add("waiting");
+      if (node.getAttribute("data-live") === text && node.querySelector(".dots")) return;
+      node.setAttribute("data-live", text);
+      node.textContent = "";
+      var words = document.createElement("span");
+      words.className = "live-text";
+      words.textContent = text;
+      var dots = document.createElement("span");
+      dots.className = "dots";
+      dots.setAttribute("aria-hidden", "true");
+      node.appendChild(words);
+      node.appendChild(dots);
+      return;
+    }
+    node.classList.remove("waiting");
+    node.removeAttribute("data-live");
+    node.textContent = text || "";
+  }
+
+  function renderScriptSegments(segments) {
+    var box = document.getElementById("script-segments");
+    if (!box) return;
+    box.textContent = "";
+    (segments || []).forEach(function (segment) {
+      var index = segment.index || 1;
+      var seconds = segment.duration_seconds;
+      var title = document.createElement("div");
+      title.className = "seg-title";
+      title.textContent = "第" + chineseOrdinal(index) + "段" + (seconds ? "（" + seconds + "秒）" : "") + "：";
+      var body = document.createElement("div");
+      body.className = "ta";
+      body.contentEditable = "true";
+      body.spellcheck = false;
+      body.textContent = segment.text || "";
+      box.appendChild(title);
+      box.appendChild(body);
+      if (segment.cite_index) {
+        var cite = document.createElement("div");
+        cite.className = "cite";
+        fillCite(cite, Number(segment.cite_index) || index, segment.cite_title || "未命名");
+        box.appendChild(cite);
+      }
+    });
+  }
+
+  async function readScriptProgress() {
+    var progress = await fetch("/api/v1/projects/" + projectId + "/progress");
+    var data = await progress.json();
+    if (!progress.ok) {
+      return { error: typeof data.detail === "string" ? data.detail : "口播稿状态读不到。" };
+    }
+    absorbProgress(data);
+    var run = data.workflow_run;
+    var found = (data.artifacts || []).filter(function (item) {
+      return item.artifact_type === "script" && item.status !== "superseded";
+    }).pop();
+    var notes = (data.events || []).filter(function (item) {
+      return item.event_type === "script_note" && run && item.workflow_run_id === run.id;
+    });
+    var segments = (data.events || []).filter(function (item) {
+      return item.event_type === "script_segment" && run && item.workflow_run_id === run.id;
+    }).map(function (item) {
+      return (item.payload_json || {}).segment;
+    }).filter(Boolean);
+    var text = "";
+    if (notes.length) {
+      var payload = notes[notes.length - 1].payload_json || {};
+      if (payload.text) text = payload.text;
+    }
+    if (found) {
+      var content = found.content_json || {};
+      var segs = content.segments && content.segments.length ? content.segments : segments;
+      if (!segs.length) {
+        // 主图内容链的 script 是 scenes 格式，映射成段落
+        segs = (content.scenes || []).map(function (scene, i) {
+          return {
+            index: scene.scene_number || i + 1,
+            text: scene.narration || scene.action || "",
+            duration_seconds: null,
+            cite_index: null
+          };
+        });
+      }
+      if (!segs.length) {
+        // 再退一步：用 dialogue 成果的旁白段
+        var dlg = (data.artifacts || []).filter(function (item) {
+          return item.artifact_type === "dialogue" && item.status !== "superseded";
+        }).pop();
+        if (dlg) {
+          segs = (((dlg.content_json || {}).segments) || []).map(function (line, i) {
+            return {
+              index: i + 1,
+              text: line.text || "",
+              duration_seconds: null,
+              cite_index: null
+            };
+          });
+        }
+      }
+      return {
+        ready: true,
+        segments: segs,
+        statusText: text || "口播稿已写好",
+        selectedCount: content.selected_count
+      };
+    }
+    if (run && run.status === "failed" && String(run.current_stage || "").indexOf("script") !== -1) {
+      return { error: "写口播稿失败：" + (run.last_error || "没有写明原因"), stage: run.current_stage };
+    }
+    return { pending: true, text: text || "正在写口播稿", segments: segments };
+  }
+
+  function stopScriptPolling() {
+    window.clearInterval(scriptTimer);
+    scriptTimer = 0;
+  }
+
+  function beginScriptWatch(options) {
+    options = options || {};
+    if (sample || !projectId) return;
+    scriptLive = true;
+    scriptStarted = true;
+    document.documentElement.classList.add("has-script");
+    stopScriptPolling();
+    if (!options.keepSegments) {
+      renderScriptSegments([]);
+    }
+    if (options.statusText) {
+      setScriptStatus(options.statusText, true);
+    }
+
+    async function tick() {
+      var result = await readScriptProgress();
+      if (result.error) {
+        setScriptStatus(result.error, false);
+        return true;
+      }
+      if (result.segments && result.segments.length) {
+        renderScriptSegments(result.segments);
+      }
+      if (result.ready) {
+        setScriptStatus(result.statusText || "口播稿已写好", false);
+        updateNodeButtons();
+        captureSurface();
+        return true;
+      }
+      setScriptStatus(result.text || "正在写口播稿", true);
+      updateNodeButtons();
+      return false;
+    }
+
+    (async function start() {
+      try {
+        if (await tick()) return;
+        scriptTimer = window.setInterval(async function () {
+          try {
+            if (await tick()) stopScriptPolling();
+          } catch (error) {
+            setScriptStatus("接口暂时连不上，仍在等", true);
+          }
+        }, 800);
+      } catch (error) {
+        setScriptStatus("口播稿状态没有连上。请确认接口在本机 8020 端口开着。", false);
+      }
+    })();
+  }
+
+  async function submitResearchSelection(regen) {
+    if (sample || !projectId) return;
+    var selected = lastSelectedSources;
+    if (!regen) {
+      selected = collectSelectedSources();
+      if (!selected.length) {
+        window.alert("请先勾选至少一条资料");
+        return;
+      }
+      lastSelectedSources = selected;
+    } else if (!selected || !selected.length) {
+      selected = collectSelectedSources();
+      lastSelectedSources = selected;
+    }
+    if (!selected || !selected.length) {
+      window.alert("没有可用来生成口播稿的资料");
+      return;
+    }
+
+    document.documentElement.classList.add("has-script");
+    scriptLive = true;
+    showPanel("script");
+    renderScriptSegments([]);
+    setScriptStatus("已采用 " + selected.length + " 条资料，开始写口播稿", true);
+    updateNodeButtons();
+
+    var response = await fetch("/api/v1/projects/" + projectId + "/script", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selected_sources: selected })
+    });
+    var data = {};
+    try { data = await response.json(); } catch (error) { data = {}; }
+    if (!response.ok) {
+      var detail = data.detail;
+      if (detail && typeof detail === "object") detail = detail.message || JSON.stringify(detail);
+      setScriptStatus(typeof detail === "string" ? detail : "口播稿没有开始生成。", false);
+      return;
+    }
+    beginScriptWatch({ statusText: "已采用 " + selected.length + " 条资料，开始写口播稿", keepSegments: true });
+  }
+
+  function maybeResumeScript() {
+    if (sample || scriptStarted || !projectId) return;
+    (async function () {
+      try {
+        var result = await readScriptProgress();
+        if (result.ready) {
+          document.documentElement.classList.add("has-script");
+          scriptLive = true;
+          scriptStarted = true;
+          renderScriptSegments(result.segments || []);
+          setScriptStatus(result.statusText || "口播稿已写好", false);
+          updateNodeButtons();
+          return;
+        }
+        if (result.pending && ((result.segments && result.segments.length) || (result.text && result.text !== "正在写口播稿"))) {
+          beginScriptWatch({ statusText: result.text, keepSegments: false });
+        }
+      } catch (error) {}
+    })();
+  }
+
+  // ===== 口播稿确认 → 按段落生成分镜 =====
+  var storyboardTimer = 0;
+  var liveShots = [];
+  var liveShotIndex = 0;
+  var storyboardRequested = false;
+
+  function setWorkEmpty(text) {
+    var node = document.getElementById("work-empty");
+    if (node) node.textContent = text;
+  }
+
+  function secondsText(value) {
+    var n = Number(value);
+    if (value === null || value === undefined || value === "" || !isFinite(n) || n <= 0) return "";
+    return String(n).replace(/\.0$/, "") + "秒";
+  }
+
+  function shortCaption(text) {
+    var s = String(text || "").replace(/\s+/g, " ").trim();
+    return s.length > 14 ? s.slice(0, 14) + "…" : s;
+  }
+
+  function paintLiveShot(index) {
+    if (!liveShots.length) return;
+    if (index < 0 || index >= liveShots.length) index = 0;
+    liveShotIndex = index;
+    var shot = liveShots[index] || {};
+    var number = shot.shot_number || index + 1;
+    var set = function (id, text) {
+      var node = document.getElementById(id);
+      if (node) node.textContent = text || "";
+    };
+    set("work-shot-name", "镜头" + number);
+    set("work-line", shot.narration);
+    set("work-visual", shot.visual_description);
+    set("work-camera", shot.camera_movement);
+    set("work-motion", shot.motion);
+    set("work-duration", secondsText(shot.duration_seconds));
+    var cards = document.querySelectorAll("#work-strip .shot");
+    for (var i = 0; i < cards.length; i++) {
+      cards[i].classList.toggle("active", i === index);
+    }
+    if (window.onLiveShotPaint) window.onLiveShotPaint(number);
+    if (window.onLiveShotVersions) window.onLiveShotVersions(number);
+  }
+
+  function renderLiveStoryboard(shots) {
+    if (sample) return;
+    liveShots = Array.isArray(shots) ? shots : [];
+    var strip = document.getElementById("work-strip");
+    if (!strip) return;
+    strip.textContent = "";
+    liveShots.forEach(function (shot, index) {
+      var card = document.createElement("div");
+      card.className = "shot no-pic";
+      card.setAttribute("data-shot-index", String(index));
+      card.setAttribute("data-shot-number", String(shot.shot_number || index + 1));
+      var cap = document.createElement("div");
+      cap.className = "cap";
+      var n = document.createElement("div");
+      n.className = "n";
+      n.textContent = "镜头" + (shot.shot_number || index + 1);
+      var s = document.createElement("div");
+      s.className = "s";
+      s.textContent = shortCaption(shot.visual_description || shot.narration);
+      var st = document.createElement("div");
+      st.className = "st wait";
+      st.textContent = secondsText(shot.duration_seconds) || "待生成";
+      cap.appendChild(n);
+      cap.appendChild(s);
+      cap.appendChild(st);
+      card.appendChild(cap);
+      card.addEventListener("click", function () {
+        paintLiveShot(index);
+      });
+      strip.appendChild(card);
+    });
+    if (liveShots.length) {
+      document.documentElement.classList.add("has-storyboard");
+      paintLiveShot(liveShotIndex < liveShots.length ? liveShotIndex : 0);
+      if (window.refreshShotThumbs) window.refreshShotThumbs();
+    }
+  }
+
+  function storyboardFromProgress(data) {
+    var run = (data && data.workflow_run) || null;
+    var stage = String((run && run.current_stage) || (data && data.current_stage) || "");
+    var status = String((run && run.status) || "");
+    var artifact = latestArtifact(data && data.artifacts, "storyboard");
+    if (artifact) {
+      return { ready: true, shots: (artifact.content_json || {}).shots || [] };
+    }
+    if (status === "failed" && stage.indexOf("storyboard") !== -1) {
+      return { error: "分镜生成失败：" + ((run && run.last_error) || "没有写明原因") };
+    }
+    if (status === "running" && stage === "storyboard") {
+      return { pending: true };
+    }
+    return { none: true };
+  }
+
+  function stopStoryboardPolling() {
+    window.clearInterval(storyboardTimer);
+    storyboardTimer = 0;
+  }
+
+  function watchStoryboard() {
+    if (sample || !projectId) return;
+    stopStoryboardPolling();
+    async function tick() {
+      var response = await fetch("/api/v1/projects/" + projectId + "/progress");
+      if (!response.ok) return false;
+      var data = await response.json();
+      absorbProgress(data);
+      var result = storyboardFromProgress(data);
+      if (result.ready) {
+        renderLiveStoryboard(result.shots);
+        updateNodeButtons();
+        return true;
+      }
+      if (result.error) {
+        setWorkEmpty(result.error + "。可以回到口播稿页再点一次「确认，进行分镜设计」。");
+        storyboardRequested = false;
+        clearScriptConfirmed();
+        updateNodeButtons();
+        return true;
+      }
+      if (result.pending) setWorkEmpty("已确认口播稿，正在按段落生成分镜……");
+      return false;
+    }
+    (async function start() {
+      try {
+        if (await tick()) return;
+      } catch (error) {}
+      storyboardTimer = window.setInterval(async function () {
+        try {
+          if (await tick()) stopStoryboardPolling();
+        } catch (error) {}
+      }, 1500);
+    })();
+  }
+
+  async function startStoryboardFromScript() {
+    if (sample || !projectId) return;
+    storyboardRequested = true;
+    markScriptConfirmed();
+    showPanel("work");
+    setWorkEmpty("已确认口播稿，正在按段落生成分镜……");
+    updateNodeButtons();
+    try {
+      var response = await fetch("/api/v1/projects/" + projectId + "/storyboard", { method: "POST" });
+      var data = {};
+      try { data = await response.json(); } catch (error) { data = {}; }
+      if (!response.ok) {
+        var detail = data.detail;
+        if (detail && typeof detail === "object") detail = detail.message || JSON.stringify(detail);
+        setWorkEmpty(typeof detail === "string" ? detail : "分镜没有开始生成。");
+        storyboardRequested = false;
+        clearScriptConfirmed();
+        updateNodeButtons();
+        return;
+      }
+      watchStoryboard();
+    } catch (error) {
+      setWorkEmpty("分镜接口连不上。请确认接口在本机 8020 端口开着。");
+      storyboardRequested = false;
+      clearScriptConfirmed();
+      updateNodeButtons();
+    }
+  }
+  var liveStoryboardSignature = "";
+
+  function syncLiveStoryboard(data) {
+    var result = storyboardFromProgress(data);
+    if (result.ready) {
+      var signature = JSON.stringify(result.shots || []);
+      if (signature !== liveStoryboardSignature) {
+        liveStoryboardSignature = signature;
+        renderLiveStoryboard(result.shots);
+      }
+      return;
+    }
+    if (result.pending) {
+      storyboardRequested = true;
+      setWorkEmpty("已确认口播稿，正在按段落生成分镜……");
+      return;
+    }
+    if (result.error && storyboardRequested) {
+      setWorkEmpty(result.error + "。可以回到口播稿页再点一次「确认，进行分镜设计」。");
+    }
+  }
+  function showPanel(name, options) {
+    options = options || {};
+    name = ProjectNav.panelFromLocation(name === "brief" || name === "research" || name === "script" || name === "work" ? "#" + name : name);
+    document.documentElement.removeAttribute("data-start");
+    var panels = document.querySelectorAll(".panel");
+    for (var i = 0; i < panels.length; i++) {
+      panels[i].hidden = panels[i].id !== "panel-" + name;
+    }
+    var steps = document.querySelectorAll(".steps .step");
+    for (var j = 0; j < steps.length; j++) {
+      steps[j].classList.toggle("current", steps[j].getAttribute("data-panel") === name);
+    }
+    if (!options.fromHistory) {
+      var hash = name === "brief" ? "" : "#" + name;
+      var next = location.pathname + location.search + hash;
+      var now = location.pathname + location.search + location.hash;
+      if (next !== now) {
+        var state = { panel: name };
+        if (options.replace) history.replaceState(state, "", next);
+        else history.pushState(state, "", next);
+      }
+    }
+    if (!sample && (name === "brief" || intakeId)) startIntake();
+  }
+
+  document.querySelector(".steps").addEventListener("click", function (event) {
+    var step = event.target.closest(".step");
+    if (!step) return;
+    showPanel(step.getAttribute("data-panel"));
+  });
+  document.body.addEventListener("click", function (event) {
+    var jump = event.target.closest("[data-goto]");
+    if (!jump) return;
+    showPanel(jump.getAttribute("data-goto"));
+  });
+  window.addEventListener("popstate", function () {
+    showPanel(ProjectNav.panelFromLocation(location.hash), { fromHistory: true });
+  });
+  showPanel(ProjectNav.panelFromLocation(location.hash), { replace: true });
+  if (!sample && projectId) startFlowWatch();
+  updateNodeButtons();
+})();
+</script>
+<script>
+(function () {
+  var stage = document.querySelector("#panel-work .canvas .bg");
+  var versions = Array.prototype.slice.call(document.querySelectorAll("#panel-work .versions .ver"));
+  function mediaOf(version) {
+    return version.querySelector("img").getAttribute("src");
+  }
+  function latest() {
+    return versions[0] || null;
+  }
+  function show(version) {
+    if (!version || !stage) return;
+    stage.src = mediaOf(version);
+    stage.alt = (version.querySelector(".name") || {}).textContent || "";
+  }
+  versions.forEach(function (version) {
+    version.addEventListener("click", function () {
+      var selected = version.classList.contains("active");
+      versions.forEach(function (item) { item.classList.remove("active"); });
+      if (!selected) version.classList.add("active");
+      show(selected ? latest() : version);
+      if (window.captureProjectSurface) window.captureProjectSurface();
+    });
+  });
+  var current = document.querySelector("#panel-work .versions .ver.active") || latest();
+  show(current);
+})();
+</script>
+<script>
+(function () {
+  "use strict";
+
+  var ctx = window.projectMediaContext;
+  var refs = document.getElementById("ref-slots");
+  if (!refs) return;
+
+  var SLOT_LABELS = {
+    three_view: "三视图", first_frame: "首帧", last_frame: "尾帧",
+    key_frame: "关键帧", prop: "物品"
+  };
+
+  var fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+  fileInput.hidden = true;
+  document.body.appendChild(fileInput);
+
+  var notice = document.createElement("div");
+  notice.className = "ref-toast";
+  notice.hidden = true;
+  document.body.appendChild(notice);
+  var noticeTimer = 0;
+  function toast(text) {
+    notice.textContent = text;
+    notice.hidden = false;
+    window.clearTimeout(noticeTimer);
+    noticeTimer = window.setTimeout(function () { notice.hidden = true; }, 2600);
+  }
+  window.__refToast = toast;
+
+  function currentShotNumber() {
+    return ctx && ctx.projectId ? ctx.shotNumber : 0;
+  }
+
+  function needProject() {
+    if (!ctx || !ctx.projectId) { toast("还没有项目。先走完需求并生成分镜。"); return false; }
+    if (!currentShotNumber()) { toast("分镜还没有生成，没有可挂参考图的镜头。"); return false; }
+    return true;
+  }
+
+  function shotBase(shotNumber) {
+    return "/api/v1/projects/" + ctx.projectId + "/shots/" + (shotNumber || currentShotNumber()) + "/references";
+  }
+  function slotApi(slot, shotNumber) {
+    return shotBase(shotNumber) + "/" + slot;
+  }
+
+  // 渲染：按后端 5 个固定坑位填充。空坑位显示占位、无删除按钮；有图才显示删除按钮。
+  function renderSlots(slots, shotNumber) {
+    var byKey = {};
+    (slots || []).forEach(function (entry) { byKey[entry.slot] = entry; });
+    Array.prototype.slice.call(refs.querySelectorAll(".ref.slot")).forEach(function (figure) {
+      var key = figure.getAttribute("data-slot");
+      var entry = byKey[key] || {};
+      var pic = figure.querySelector(".pic");
+      var close = figure.querySelector(".close");
+      var img = pic.querySelector("img");
+      var ph = pic.querySelector(".ph");
+      var filled = !!entry.image;
+      figure.classList.toggle("filled", filled);
+      if (filled) {
+        if (ph) ph.remove();
+        if (!img) {
+          img = document.createElement("img");
+          pic.insertBefore(img, pic.firstChild);
+        }
+        img.src = entry.image.file_url;
+        img.alt = entry.image.filename;
+        if (!close) {
+          close = document.createElement("button");
+          close.className = "close";
+          close.type = "button";
+          close.setAttribute("aria-label", "清除");
+          close.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2.2 2.2l5.6 5.6M7.8 2.2L2.2 7.8" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/></svg>';
+          pic.appendChild(close);
+        }
+        close.setAttribute("data-slot", key);
+        close.setAttribute("data-shot", String(shotNumber));
+      } else {
+        if (img) img.remove();
+        if (close) close.remove();
+        if (!ph) {
+          ph = document.createElement("span");
+          ph.className = "ph";
+          ph.textContent = "＋";
+          pic.appendChild(ph);
+        }
+      }
+    });
+  }
+
+  function loadSlots(shotNumber) {
+    if (!ctx.projectId || !shotNumber) return;
+    fetch(shotBase(shotNumber) + "?_=" + Date.now())
+      .then(function (r) { return r.ok ? r.json() : []; })
+      .then(function (data) { renderSlots(data, shotNumber); if (window.refreshShotThumbs) window.refreshShotThumbs(); })
+      .catch(function () {});
+  }
+
+  window.onLiveShotPaint = function (shotNumber) { loadSlots(shotNumber); };
+
+  // 点击坑位：已填充时删除按钮清除；否则打开该坑位来源选择。
+  refs.addEventListener("click", function (event) {
+    var close = event.target.closest(".close");
+    if (close) {
+      var key = close.getAttribute("data-slot");
+      var shot = Number(close.getAttribute("data-shot"));
+      fetch(slotApi(key, shot), { method: "DELETE" })
+        .then(function (r) {
+          if (r.ok || r.status === 404) {
+            if (key === "first_frame") window.__slotEpoch = (window.__slotEpoch || 0) + 1;
+            loadSlots(shot);
+          }
+        })
+        .catch(function () {});
+      return;
+    }
+    var figure = event.target.closest(".ref.slot");
+    if (!figure) return;
+    if (!needProject()) return;
+    openSourcePicker(figure.getAttribute("data-slot"));
+  });
+
+  var activeSlot = null;
+
+  var mask = document.createElement("div");
+  mask.className = "lib-mask";
+  mask.hidden = true;
+  mask.innerHTML =
+    '<div class="lib-modal">' +
+    '<div class="lib-head"><b class="src-title">选择图片</b>' +
+    '<button class="mini" type="button" id="src-local">本地上传</button>' +
+    '<button class="mini lib-close" type="button" id="src-close">关闭</button></div>' +
+    '<div class="lib-body" id="src-body"></div>' +
+    "</div>";
+  document.body.appendChild(mask);
+
+  document.getElementById("src-close").addEventListener("click", closeMask);
+  mask.addEventListener("click", function (e) { if (e.target === mask) closeMask(); });
+  function closeMask() { mask.hidden = true; }
+
+  function openSourcePicker(slot) {
+    activeSlot = slot;
+    mask.querySelector(".src-title").textContent = "为「" + (SLOT_LABELS[slot] || slot) + "」选择图片";
+    mask.hidden = false;
+    renderLibraryPick();
+  }
+
+  document.getElementById("src-local").addEventListener("click", function () {
+    if (!activeSlot) return;
+    fileInput.dataset.slot = activeSlot;
+    fileInput.dataset.shot = String(currentShotNumber());
+    fileInput.click();
+  });
+
+  fileInput.addEventListener("change", function () {
+    var file = (fileInput.files || [])[0];
+    var slot = fileInput.dataset.slot;
+    var shot = Number(fileInput.dataset.shot || currentShotNumber());
+    fileInput.value = "";
+    if (!file || !slot || !shot) return;
+    var form = new FormData();
+    form.append("file", file);
+    fetch(slotApi(slot, shot) + "/upload", { method: "POST", body: form })
+      .then(function (r) {
+        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (b) { throw new Error(b.detail || "上传失败 " + r.status); });
+        return r.json();
+      })
+      .then(function () {
+        if (slot === "first_frame") window.__slotEpoch = (window.__slotEpoch || 0) + 1;
+        closeMask(); toast("已设置" + (SLOT_LABELS[slot] || slot)); loadSlots(shot);
+      })
+      .catch(function (e) { toast(e.message); });
+  });
+
+  function renderLibraryPick() {
+    var body = document.getElementById("src-body");
+    body.textContent = "";
+    body.appendChild(document.createTextNode("素材库读取中……"));
+    fetch("/api/v1/library")
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("素材库接口不可用")); })
+      .then(function (folders) {
+        body.textContent = "";
+        var any = false;
+        folders.forEach(function (folder) {
+          if (!folder.items.length) return;
+          any = true;
+          var label = document.createElement("div");
+          label.className = "lib-folder";
+          label.textContent = folder.name;
+          body.appendChild(label);
+          var row = document.createElement("div");
+          row.className = "lib-row";
+          folder.items.forEach(function (item) {
+            var cell = document.createElement("button");
+            cell.className = "lib-cell pick";
+            cell.type = "button";
+            cell.title = "用这张填充坑位";
+            var img = document.createElement("img");
+            img.src = item.file_url;
+            img.alt = item.filename;
+            cell.appendChild(img);
+            cell.addEventListener("click", function () { pickFromLibrary(item.id); });
+            row.appendChild(cell);
+          });
+          body.appendChild(row);
+        });
+        if (!any) body.textContent = "素材库还没有图片。点右上「本地上传」从电脑选一张。";
+      })
+      .catch(function (e) { body.textContent = e.message; });
+  }
+
+  function pickFromLibrary(itemId) {
+    var slot = activeSlot;
+    var shot = currentShotNumber();
+    if (!slot || !shot) return;
+    fetch(slotApi(slot, shot) + "/from-library", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ library_item_id: itemId })
+    })
+      .then(function (r) {
+        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (b) { throw new Error(b.detail || "导入失败 " + r.status); });
+        return r.json();
+      })
+      .then(function () {
+        if (slot === "first_frame") window.__slotEpoch = (window.__slotEpoch || 0) + 1;
+        closeMask(); toast("已从素材库设置" + (SLOT_LABELS[slot] || slot)); loadSlots(shot);
+      })
+      .catch(function (e) { toast(e.message); });
+  }
+
+  // 顶部「+素材库」「+ 上传」：作用于当前镜头的第一个空坑位。
+  document.getElementById("ref-upload").addEventListener("click", function () {
+    if (!needProject()) return;
+    openSourcePicker(activeSlot || "three_view");
+    document.getElementById("src-local").click();
+  });
+  document.getElementById("ref-pick-library").addEventListener("click", function () {
+    if (!needProject()) return;
+    openSourcePicker(activeSlot || "three_view");
+  });
+
+  var observer = new MutationObserver(function () {
+    if (ctx.projectId && currentShotNumber()) loadSlots(currentShotNumber());
+  });
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+})();
+</script>
+<script>
+(function () {
+  "use strict";
+
+  var ctx = window.projectMediaContext;
+
+  // ===== 播放弹框：镜头视频与成片共用 =====
+  var playMask = document.createElement("div");
+  playMask.className = "play-mask";
+  playMask.hidden = true;
+  playMask.innerHTML =
+    '<div class="play-modal">' +
+    '<div class="play-head"><b id="play-title"></b>' +
+    '<button class="mini" type="button" id="play-close">关闭</button></div>' +
+    '<video id="play-video" controls playsinline></video>' +
+    "</div>";
+  document.body.appendChild(playMask);
+  var playVideo = playMask.querySelector("#play-video");
+  function openPlay(title, url) {
+    playMask.querySelector("#play-title").textContent = title;
+    playVideo.src = url;
+    playMask.hidden = false;
+    playVideo.play().catch(function () {});
+  }
+  function closePlay() {
+    playVideo.pause();
+    playVideo.removeAttribute("src");
+    playVideo.load();
+    playMask.hidden = true;
+  }
+  playMask.querySelector("#play-close").addEventListener("click", closePlay);
+  playMask.addEventListener("click", function (event) {
+    if (event.target === playMask) closePlay();
+  });
+
+  // ===== 镜头版本：当前镜头的真实通过版视频 =====
+  var versions = document.querySelector("#panel-work .versions");
+  var stage = document.querySelector("#panel-work .canvas");
+  var currentShot = 0;
+
+  function shotVideoUrl(shot) {
+    // 已通过优先；已生成待审也能看（preview_video_asset_id）
+    var assetId = shot.approved_video_asset_id || shot.preview_video_asset_id;
+    return "/api/v1/assets/" + assetId + "/file";
+  }
+
+  function paintVersions(shotNumber) {
+    currentShot = shotNumber;
+    if (!versions || !ctx.projectId) return;
+    versions.textContent = "";
+    if (!stage) return;
+    var shot = (ctx.shots || []).filter(function (item) {
+      return item.shot_number === shotNumber;
+    })[0];
+    // 主播放区：盖满整个中间列（参考图 + 画布），默认不播，中央播放按钮
+    Array.prototype.slice.call(document.querySelectorAll("#panel-work .shot-player")).forEach(function (node) {
+      node.remove();
+    });
+    if (shot && (shot.approved_video_asset_id || shot.preview_video_asset_id)) {
+      var firstFrame = "/api/v1/projects/" + ctx.projectId +
+        "/shots/" + shotNumber + "/references/first_frame/file";
+      var player = document.createElement("div");
+      player.className = "shot-player";
+      var video = document.createElement("video");
+      video.className = "sp-video";
+      video.src = shotVideoUrl(shot);
+      video.poster = firstFrame;
+      video.preload = "metadata";
+      video.playsInline = true;
+      var playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "sp-play";
+      playBtn.setAttribute("aria-label", "播放本镜");
+      playBtn.innerHTML =
+        '<span class="sp-ico"><svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>';
+      player.appendChild(video);
+      player.appendChild(playBtn);
+      // 只占画布区，参考图条保持可见
+      stage.appendChild(player);
+      playBtn.addEventListener("click", function () {
+        video.controls = true;
+        player.classList.add("playing");
+        var starting = video.play();
+        if (starting && starting.catch) {
+          starting.catch(function () {
+            player.classList.remove("playing");
+          });
+        }
+      });
+      video.addEventListener("pause", function () {
+        player.classList.remove("playing");
+      });
+      video.addEventListener("ended", function () {
+        player.classList.remove("playing");
+        video.controls = false;
+        video.currentTime = 0;
+      });
+      var durText = shot.duration_seconds
+        ? String(Number(shot.duration_seconds)).replace(/\.0$/, "") + "s"
+        : "—";
+      var passText = shot.approved_video_asset_id ? "已通过" : "待审核";
+      var card = document.createElement("button");
+      card.type = "button";
+      card.className = "ver active";
+      card.innerHTML =
+        '<img src="' + firstFrame + '" alt="">' +
+        '<div class="cap"><div class="n">镜头' + shotNumber + '视频 · ' + durText + ' · ' + passText + '</div></div>';
+      card.addEventListener("click", function () {
+        video.currentTime = 0;
+        video.controls = true;
+        player.classList.add("playing");
+        var starting = video.play();
+        if (starting && starting.catch) starting.catch(function () {});
+      });
+      versions.appendChild(card);
+    } else {
+      var hint = document.createElement("div");
+      hint.className = "folder-empty";
+      hint.style.padding = "14px";
+      hint.textContent = shot ? "这一镜还没有通过的镜头视频" : "还没有镜头";
+      versions.appendChild(hint);
+    }
+    paintGateCard(shotNumber, shot);
+    syncGenButton(shot);
+  }
+
+  function escapeText(value) {
+    var div = document.createElement("div");
+    div.textContent = String(value || "");
+    return div.innerHTML;
+  }
+
+  // 镜头视频进画布播放器：默认首帧封面 + 中央播放
+  function playInCanvas(url, shotNumber) {
+    if (!stage) return;
+    Array.prototype.slice.call(stage.querySelectorAll(".shot-player")).forEach(function (node) {
+      node.remove();
+    });
+    var firstFrame = "/api/v1/projects/" + ctx.projectId +
+      "/shots/" + shotNumber + "/references/first_frame/file";
+    var player = document.createElement("div");
+    player.className = "shot-player";
+    var video = document.createElement("video");
+    video.className = "sp-video";
+    video.src = url;
+    video.poster = firstFrame;
+    video.preload = "metadata";
+    video.playsInline = true;
+    var playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "sp-play";
+    playBtn.setAttribute("aria-label", "播放");
+    playBtn.innerHTML =
+      '<span class="sp-ico"><svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>';
+    player.appendChild(video);
+    player.appendChild(playBtn);
+    stage.appendChild(player);
+    playBtn.addEventListener("click", function () {
+      video.controls = true;
+      player.classList.add("playing");
+      var starting = video.play();
+      if (starting && starting.catch) starting.catch(function () { player.classList.remove("playing"); });
+    });
+    video.addEventListener("pause", function () { player.classList.remove("playing"); });
+    video.addEventListener("ended", function () {
+      player.classList.remove("playing");
+      video.controls = false;
+      video.currentTime = 0;
+    });
+  }
+
+  // ===== 「生成镜头」：手动放行工作流闸门，只有点了才调生视频接口 =====
+  var genBtn = document.getElementById("gen-shot-video");
+  var genLabel = document.getElementById("gen-shot-label");
+
+  function gateOf(shot) {
+    // 还没有镜头行（分镜未确认/未物化）：没有可生成的镜头
+    if (!shot) return "none";
+    if (shot.approved_video_asset_id || shot.preview_video_asset_id) return "done";
+    if (shot.status === "failed") return "failed";
+    return "waiting";
+  }
+
+  // 待放行时在版本区补一张卡，提示点「生成镜头」才会生成
+  function paintGateCard(shotNumber, shot) {
+    if (!versions) return;
+    Array.prototype.slice.call(versions.querySelectorAll(".ver.gate")).forEach(function (node) {
+      node.remove();
+    });
+    if (!shot || gateOf(shot) !== "waiting") return;
+    var card = document.createElement("button");
+    card.type = "button";
+    card.className = "ver gate";
+    var firstFrame = "/api/v1/projects/" + ctx.projectId +
+      "/shots/" + shotNumber + "/references/first_frame/file";
+    card.innerHTML =
+      '<img src="' + firstFrame + '" alt=""><div class="gate-mask">' +
+      '<span class="gate-btn">▶ 生成视频</span>' +
+      '<span class="gate-hint">点此才调接口</span></div>' +
+      '<div class="cap"><div class="n">镜头' + shotNumber + '视频 · 待生成</div></div>';
+    card.addEventListener("click", function () {
+      startGenerate(shotNumber);
+    });
+    versions.insertBefore(card, versions.firstChild);
+  }
+
+  function syncGenButton(shot) {
+    if (!genBtn || !genLabel) return;
+    var gate = gateOf(shot);
+    var busy = !!shot && (shot.status === "generating" || shot.status === "awaiting_review");
+    genBtn.disabled = gate === "done" || busy;
+    if (gate === "done") {
+      genLabel.textContent = "已生成";
+    } else if (gate === "none") {
+      genLabel.textContent = "先确认分镜";
+    } else if (busy) {
+      genLabel.textContent = "视频生成中…";
+    } else {
+      genLabel.textContent = "生成镜头";
+    }
+  }
+
+  function confirmStoryboard() {
+    if (!ctx.projectId) {
+      if (window.__refToast) window.__refToast("项目还没建好。");
+      return;
+    }
+    genBtn.disabled = true;
+    genLabel.textContent = "确认中…";
+    fetch("/api/v1/projects/" + ctx.projectId + "/storyboard/confirm", {
+      method: "POST"
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (body) {
+          if (!r.ok) throw new Error(body.detail || "确认分镜失败（" + r.status + "）");
+          return body;
+        });
+      })
+      .then(function (body) {
+        var n = body.shot_count || 0;
+        if (window.__refToast) window.__refToast("已确认分镜，" + n + " 个镜头待生成");
+        if (window.refreshFlowNow) window.refreshFlowNow();
+        genBtn.disabled = false;
+      })
+      .catch(function (error) {
+        if (window.__refToast) window.__refToast(error.message);
+        genBtn.disabled = false;
+        genLabel.textContent = "先确认分镜";
+      });
+  }
+
+  function currentShotRow(number) {
+    return (ctx.shots || []).filter(function (item) {
+      return item.shot_number === number;
+    })[0];
+  }
+
+  function startGenerate(shotNumber) {
+    if (!ctx.projectId) {
+      if (window.__refToast) window.__refToast("先走完需求并生成分镜。");
+      return;
+    }
+    var number = shotNumber || currentShot;
+    var shot = currentShotRow(number);
+    if (!number || !shot || !shot.id) {
+      if (window.__refToast) window.__refToast("还没有镜头，先做分镜设计。");
+      return;
+    }
+    if (gateOf(shot) === "done") {
+      if (window.__refToast) window.__refToast("镜头" + number + "视频已生成");
+      return;
+    }
+    genBtn.disabled = true;
+    genLabel.textContent = "提交中…";
+    fetch("/api/v1/projects/" + ctx.projectId + "/shots/" + shot.id + "/trigger-video", {
+      method: "POST"
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (body) {
+          if (!r.ok) throw new Error(body.detail || "生成没有开始（" + r.status + "）");
+          return body;
+        });
+      })
+      .then(function () {
+        if (window.__refToast) window.__refToast("已开始生成镜头" + number + "视频");
+        if (window.refreshFlowNow) window.refreshFlowNow();
+      })
+      .catch(function (error) {
+        if (window.__refToast) window.__refToast(error.message);
+        genBtn.disabled = false;
+        genLabel.textContent = "生成镜头";
+      });
+  }
+
+  if (genBtn) {
+    genBtn.addEventListener("click", function () {
+      if (genBtn.disabled) return;
+      var shot = currentShotRow(currentShot);
+      if (gateOf(shot) === "none") {
+        confirmStoryboard();
+        return;
+      }
+      startGenerate(currentShot);
+    });
+  }
+
+  window.onLiveShotVersions = paintVersions;
+
+  // ===== 镜头带缩略图：自动用该镜「首帧」坑位图作预览 =====
+  // __slotEpoch 由坑位上传/导入/清除后 +1，仅在图真变化时才重取缩略图。
+  var thumbState = {};
+  function refreshShotThumbs() {
+    if (!ctx.projectId) return;
+    var epoch = window.__slotEpoch || 0;
+    var cards = document.querySelectorAll("#work-strip .shot");
+    Array.prototype.slice.call(cards).forEach(function (card) {
+      var number = Number(card.getAttribute("data-shot-number"));
+      if (!number) return;
+      var url = "/api/v1/projects/" + ctx.projectId + "/shots/" + number + "/references/first_frame/file?v=" + epoch;
+      var img = card.querySelector("img.thumb");
+      if (thumbState[number] === url) {
+        if (img) card.classList.remove("no-pic");
+        return;
+      }
+      thumbState[number] = url;
+      if (!img) {
+        img = document.createElement("img");
+        img.className = "thumb";
+        img.alt = "";
+        card.insertBefore(img, card.firstChild);
+      }
+      img.removeAttribute("src");
+      img.src = url;
+      img.onload = function () { card.classList.remove("no-pic"); };
+      img.onerror = function () {
+        // 首帧坑位为空：撤掉图，保持无图卡样式
+        if (thumbState[number] === url) {
+          img.remove();
+          thumbState[number] = "";
+          card.classList.add("no-pic");
+        }
+      };
+    });
+  }
+  window.refreshShotThumbs = refreshShotThumbs;
+
+  // 进度刷新后（approve 完成时），重画当前镜头版本
+  var refreshVersions = function () {
+    if (currentShot) paintVersions(currentShot);
+  };
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refreshVersions();
+  });
+  window.setInterval(refreshVersions, 6000);
+
+  // ===== 成片播放：占用中间画布区，右上角关闭后还给镜头 =====
+  var finalBox = document.getElementById("final-player");
+  var finalVideo = document.getElementById("final-video");
+  var finalTitle = finalBox && finalBox.querySelector(".fp-title");
+
+  function openFinal() {
+    if (!finalBox || !finalVideo) return;
+    if (!ctx.compositionAssetId) return;
+    finalVideo.src = "/api/v1/assets/" + ctx.compositionAssetId + "/file";
+    if (finalTitle) {
+      finalTitle.textContent = "成片（" + ((ctx.shots || []).length) + " 镜拼接）";
+    }
+    finalBox.hidden = false;
+    finalVideo.play().catch(function () {});
+  }
+
+  function closeFinal() {
+    if (!finalBox || !finalVideo) return;
+    finalVideo.pause();
+    finalVideo.removeAttribute("src");
+    finalVideo.load();
+    finalBox.hidden = true;
+  }
+
+  if (finalBox) {
+    finalBox.querySelector("#final-close").addEventListener("click", closeFinal);
+  }
+
+  // 合成按钮：未合成时点它发起合成；已合成时点它播放成片（同一颗按钮）。
+  var composeBtn = document.getElementById("compose-video");
+  if (composeBtn) {
+    composeBtn.addEventListener("click", function () {
+      if (composeBtn.classList.contains("play-final")) {
+        openFinal();
+        return;
+      }
+      if (composeBtn.disabled || !ctx.projectId) return;
+      composeBtn.disabled = true;
+      composeBtn.textContent = "合成中…";
+      fetch("/api/v1/projects/" + ctx.projectId + "/compose", { method: "POST" })
+        .then(function (r) { return r.json().catch(function () { return {}; }); })
+        .then(function (body) {
+          if (window.refreshFlowNow) window.refreshFlowNow();
+          if (window.updateNodeButtonsNow) window.updateNodeButtonsNow();
+        })
+        .catch(function () {})
+        .then(function () {
+          if (window.updateNodeButtonsNow) window.updateNodeButtonsNow();
+        });
+    });
+  }
+})();
+</script>
+</body></html>

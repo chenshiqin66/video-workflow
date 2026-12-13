@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>片场确认稿</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@420;560;700&display=swap" rel="stylesheet" />
+    <style>
+      :root {
+        --bg: #101218;
+        --panel: #171a22;
+        --card: #1e222c;
+        --line: #313744;
+        --text: #f2f4f8;
+        --dim: #a7b0c0;
+        --blue: #3d7eff;
+        --ok: #7dcea0;
+        --warn: #e2b657;
+        --gap: #c9844a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font: 16px/1.5 "Noto Sans SC", sans-serif;
+      }
+      button, input, textarea, select { font: inherit; color: inherit; }
+      button { cursor: pointer; }
+      :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+      .app { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; }
+      .nav {
+        background: #0c0e14;
+        border-right: 1px solid var(--line);
+        padding: 16px 12px 24px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .nav h1 { font-size: 16px; margin: 8px 8px 16px; font-weight: 560; }
+      .group { margin: 12px 8px 4px; color: var(--dim); font-size: 12px; letter-spacing: 0.08em; }
+      .nav button {
+        width: 100%;
+        text-align: left;
+        border: 0;
+        background: transparent;
+        border-radius: 8px;
+        min-height: 40px;
+        padding: 8px 10px;
+      }
+      .nav button[aria-pressed="true"] { background: #1d4ed8; }
+      .nav .foot { margin-top: auto; color: var(--dim); font-size: 13px; padding: 8px; }
+      main { padding: 20px 28px 40px; }
+      .screen { display: none; }
+      .screen.on { display: block; }
+      h2 { margin: 0 0 6px; font-size: 22px; }
+      .hint { color: var(--dim); margin: 0 0 16px; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+      label { display: grid; gap: 6px; font-size: 14px; color: var(--dim); }
+      input, textarea, select {
+        width: 100%;
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 10px 12px;
+        min-height: 44px;
+      }
+      textarea { min-height: 88px; resize: vertical; }
+      .span { grid-column: 1 / -1; }
+      .gap { border-style: dashed; border-color: var(--gap); }
+      .tag {
+        display: inline-block;
+        margin-left: 8px;
+        color: var(--gap);
+        border: 1px dashed var(--gap);
+        border-radius: 999px;
+        padding: 0 8px;
+        font-size: 12px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+      }
+      .card h3 { margin: 0 0 6px; font-size: 16px; }
+      .url { color: #8eb6ff; font-size: 13px; word-break: break-all; }
+      .angle {
+        display: inline-block;
+        margin-top: 8px;
+        background: #2a3140;
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: 12px;
+        color: var(--dim);
+      }
+      .check { display: flex; gap: 12px; align-items: flex-start; }
+      .check input { width: 18px; min-height: 18px; margin-top: 4px; }
+      .para-head { display: flex; justify-content: space-between; color: var(--dim); font-size: 14px; }
+      .cites { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+      .cites span { font-size: 12px; color: #d7e4ff; background: #243044; border-radius: 999px; padding: 2px 8px; }
+      .desk { display: grid; grid-template-columns: 180px minmax(0, 1fr) 280px; gap: 14px; align-items: start; }
+      .shot-list button, .primary, .ghost {
+        border-radius: 8px;
+        min-height: 40px;
+      }
+      .shot-list button {
+        width: 100%;
+        text-align: left;
+        margin-bottom: 8px;
+        background: var(--card);
+        border: 1px solid var(--line);
+        padding: 8px 10px;
+      }
+      .shot-list button[aria-pressed="true"] { border-color: var(--blue); }
+      .primary { background: var(--blue); color: white; border: 0; padding: 0 14px; }
+      .ghost { background: transparent; border: 1px solid var(--line); color: var(--text); padding: 0 14px; }
+      .actions { display: flex; gap: 8px; margin-top: 12px; }
+      .state { font-size: 13px; }
+      .state.ok { color: var(--ok); }
+      .state.wait { color: var(--warn); }
+      .frame {
+        background: #000;
+        aspect-ratio: 16 / 9;
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      .frame img, .frame video { width: 100%; height: 100%; object-fit: contain; }
+      .empty {
+        aspect-ratio: 16 / 9;
+        border: 1px dashed var(--line);
+        border-radius: 8px;
+        display: grid;
+        place-items: center;
+        color: var(--dim);
+        text-align: center;
+        padding: 12px;
+      }
+      audio, .media video { width: 100%; margin-top: 8px; }
+      @media (max-width: 980px) {
+        .app, .grid, .desk { grid-template-columns: 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <aside class="nav">
+        <div class="group">项目</div>
+        <button type="button" data-screen="home">全部项目</button>
+        <h1>窗台上的猫</h1>
+        <div class="group">内容生产</div>
+        <button type="button" data-screen="brief" aria-pressed="true">1 需求</button>
+        <button type="button" data-screen="sources">2 资料</button>
+        <button type="button" data-screen="script">3 口播稿</button>
+        <button type="button" data-screen="board">4 分镜</button>
+        <div class="group">视频生产</div>
+        <button type="button" data-screen="media">5 逐镜成片</button>
+        <button type="button" data-screen="film">6 成片</button>
+        <p class="foot">橙色虚线是现在写不进接口的项。实线框对应已有字段。</p>
+      </aside>
+      <main>
+        <section class="screen" id="home">
+          <h2>全部项目</h2>
+          <p class="hint">回到未做完的项目。列表接口还没有，下面两条只占位置。</p>
+          <article class="card"><h3>窗台上的猫</h3><p>内容生产 · 分镜待逐镜确认</p></article>
+          <article class="card"><h3>雨夜车站</h3><p>视频生产 · 镜头 2 待审</p></article>
+        </section>
+
+        <section class="screen on" id="brief">
+          <h2>需求 <span class="tag">部分未接线</span></h2>
+          <p class="hint">先把约束写全，再去检索资料。改完可以回看，不会直接开拍。</p>
+          <div class="grid">
+            <label class="span">一句话需求
+              <textarea>一只猫在窗台上打盹</textarea>
+            </label>
+            <label>受众 <span class="tag">未接线</span>
+              <input class="gap" value="一个人看的短视频" />
+            </label>
+            <label>视觉风格 <span class="tag">未接线</span>
+              <input class="gap" value="干净、电影感、适合短视频" />
+            </label>
+            <label>时长（秒）
+              <input value="60" />
+            </label>
+            <label>镜头数 <span class="tag">未接线</span>
+              <input class="gap" value="2" />
+            </label>
+            <label class="span">禁区或必须包含 <span class="tag">未接线</span>
+              <textarea class="gap">不要出现文字水印。猫必须在窗台上。</textarea>
+            </label>
+          </div>
+          <div class="actions"><button class="primary" type="button" data-go="sources">用这些条件去找资料</button></div>
+        </section>
+
+        <section class="screen" id="sources">
+          <h2>资料 <span class="tag">整页未接线</span></h2>
+          <p class="hint">检索结果放在这里。勾选要采用的条目，口播稿只依据选中的写。现在的调研是整份占位文本，没有来源，也不能勾选。</p>
+          <article class="card check">
+            <input type="checkbox" checked disabled />
+            <div>
+              <h3>窗台午睡与短视频停留</h3>
+              <div class="url">https://example.invalid/mock-source</div>
+              <p>待核验事实：一只猫在窗台上打盹是本次主题。</p>
+              <span class="angle">角度：开场特写</span>
+            </div>
+          </article>
+          <article class="card check">
+            <input type="checkbox" disabled />
+            <div>
+              <h3>从静止到出发</h3>
+              <div class="url">https://example.invalid/mock-source-2</div>
+              <p>推断：观众会关注这件事的故事性。未勾选则不进入口播。</p>
+              <span class="angle">角度：转折</span>
+            </div>
+          </article>
+        </section>
+
+        <section class="screen" id="script">
+          <h2>口播稿 <span class="tag">依据未接线</span></h2>
+          <p class="hint">由选中的资料生成。每一段能改、有时长、挂着依据。确认稿不提供「整份一次通过」。</p>
+          <div class="grid">
+            <label>标题<input value="窗台上的猫" /></label>
+            <label>视觉风格 <span class="tag">未接线</span><input class="gap" value="干净、电影感、适合短视频" /></label>
+          </div>
+          <article class="card">
+            <div class="para-head"><strong>第 1 段</strong><span>5 秒</span></div>
+            <textarea>故事从一只猫在窗台上打盹开始。</textarea>
+            <div class="cites"><span>依据：窗台午睡与短视频停留</span></div>
+          </article>
+          <article class="card">
+            <div class="para-head"><strong>第 2 段</strong><span>7 秒</span></div>
+            <textarea>我已经准备好继续向前。</textarea>
+            <div class="cites"><span>依据：未选用资料，这段现在不该出现</span></div>
+          </article>
+          <div class="actions"><button class="primary" type="button" data-go="board">按段落生成分镜</button></div>
+        </section>
+
+        <section class="screen" id="board">
+          <h2>分镜</h2>
+          <p class="hint">每个镜头单独确认画面和台词。这一步不播视频，也不要一颗按钮把两镜一起通过。</p>
+          <div class="desk">
+            <div class="shot-list" id="board-list"></div>
+            <div>
+              <label>画面
+                <textarea id="board-visual"></textarea>
+              </label>
+              <label>台词
+                <textarea id="board-line"></textarea>
+              </label>
+              <div class="grid">
+                <label>运镜 <span class="tag">未接线</span><input class="gap" id="board-camera" /></label>
+                <label>运动 <span class="tag">未接线</span><input class="gap" id="board-motion" /></label>
+                <label>时长（秒）<input id="board-duration" /></label>
+              </div>
+              <p class="state wait" id="board-state"></p>
+              <div class="actions">
+                <button class="primary" type="button" id="confirm-shot">确认这一镜</button>
+                <button class="ghost" type="button" id="return-shot">退回这一镜</button>
+              </div>
+            </div>
+            <aside>
+              <div class="empty">视频流程才出现首帧和成片。分镜确认的是文字。</div>
+              <p class="hint">两镜都确认之后，才进入逐镜成片。现在的接口仍是整份内容点一次批准。</p>
+            </aside>
+          </div>
+        </section>
+
+        <section class="screen" id="media">
+          <h2>逐镜成片</h2>
+          <p class="hint">内容分镜都确认后才到这里。每一镜单独看首帧、对白和视频，再通过或驳回这一镜。</p>
+          <div class="desk">
+            <div class="shot-list">
+              <button type="button" data-media="1" aria-pressed="true">镜头 1<small class="state wait"> 待审</small></button>
+              <button type="button" data-media="2" aria-pressed="false">镜头 2<small class="state wait"> 待审</small></button>
+            </div>
+            <div>
+              <div class="frame">
+                <img id="still" alt="镜头 1 首帧" src="../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/shots/aee6bcc5-c3f8-4dd7-a671-e7ba04ca174f.png" />
+              </div>
+              <p>对白</p>
+              <audio id="voice" controls src="../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/audio/2083d08e-15b4-42f8-b0e3-2ed051239223.wav"></audio>
+              <p>视频 · 仍是占位片</p>
+              <video class="media" controls src="../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/shots/60dde96b-c070-4768-bad3-39362ed83c4c.mp4"></video>
+            </div>
+            <aside>
+              <h3 id="media-title">镜头 1</h3>
+              <p id="media-copy">特写。旁白：故事从一只猫在窗台上打盹开始。</p>
+              <div class="actions">
+                <button class="primary" type="button">通过这一镜</button>
+                <button class="ghost" type="button">驳回这一镜</button>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <section class="screen" id="film">
+          <h2>成片</h2>
+          <p class="hint">每镜视频都通过，且对白就绪或明确跳过，才到这里。</p>
+          <div class="frame">
+            <video controls src="../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/compose/cefa59e3-87c2-4573-a299-0c633de963d8.mp4"></video>
+          </div>
+          <p class="hint">当前文件仍是占位片。真视频没生成时，下载到的就是这条。</p>
+          <button class="primary" type="button">下载</button>
+        </section>
+      </main>
+    </div>
+    <script>
+      const shots = [
+        { id: 1, visual: "特写镜头展示一只猫在窗台上打盹。", line: "故事从一只猫在窗台上打盹开始。", duration: "5", camera: "固定特写", motion: "猫的耳朵动一下", ok: false },
+        { id: 2, visual: "镜头拉远，主角坚定地走向远方。", line: "我已经准备好继续向前。", duration: "7", camera: "缓缓拉远", motion: "人向前走", ok: false }
+      ];
+      let current = 0;
+      const list = document.getElementById("board-list");
+
+      function paintBoard() {
+        list.innerHTML = "";
+        shots.forEach((shot, index) => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.setAttribute("aria-pressed", String(index === current));
+          button.innerHTML = "镜头 " + shot.id + "<br><small class='" + (shot.ok ? "state ok" : "state wait") + "'>" + (shot.ok ? "已确认" : "待确认") + "</small>";
+          button.addEventListener("click", () => { current = index; paintBoard(); });
+          list.appendChild(button);
+        });
+        const shot = shots[current];
+        document.getElementById("board-visual").value = shot.visual;
+        document.getElementById("board-line").value = shot.line;
+        document.getElementById("board-duration").value = shot.duration;
+        document.getElementById("board-camera").value = shot.camera;
+        document.getElementById("board-motion").value = shot.motion;
+        const state = document.getElementById("board-state");
+        state.textContent = shot.ok ? "这一镜已确认" : "这一镜还没确认";
+        state.className = shot.ok ? "state ok" : "state wait";
+      }
+
+      document.getElementById("confirm-shot").addEventListener("click", () => {
+        const shot = shots[current];
+        shot.visual = document.getElementById("board-visual").value;
+        shot.line = document.getElementById("board-line").value;
+        shot.duration = document.getElementById("board-duration").value;
+        shot.ok = true;
+        paintBoard();
+      });
+      document.getElementById("return-shot").addEventListener("click", () => {
+        shots[current].ok = false;
+        paintBoard();
+      });
+
+      function show(name) {
+        document.querySelectorAll(".nav button[data-screen]").forEach((button) => {
+          button.setAttribute("aria-pressed", String(button.dataset.screen === name));
+        });
+        document.querySelectorAll(".screen").forEach((screen) => {
+          screen.classList.toggle("on", screen.id === name);
+        });
+      }
+      document.querySelectorAll("[data-screen]").forEach((button) => {
+        button.addEventListener("click", () => show(button.dataset.screen));
+      });
+      document.querySelectorAll("[data-go]").forEach((button) => {
+        button.addEventListener("click", () => show(button.dataset.go));
+      });
+
+      const media = {
+        1: {
+          title: "镜头 1",
+          copy: "特写。旁白：故事从一只猫在窗台上打盹开始。",
+          still: "../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/shots/aee6bcc5-c3f8-4dd7-a671-e7ba04ca174f.png",
+          voice: "../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/audio/2083d08e-15b4-42f8-b0e3-2ed051239223.wav"
+        },
+        2: {
+          title: "镜头 2",
+          copy: "拉远。主角：我已经准备好继续向前。",
+          still: "../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/shots/6c2694ee-c650-493e-ad5c-c95937d1b364.png",
+          voice: "../../storage/a0d98894-cc8f-4312-8953-c509dd5b5ff8/audio/5dc9b0b8-0367-45d0-a46b-889f28d40a99.wav"
+        }
+      };
+      document.querySelectorAll("[data-media]").forEach((button) => {
+        button.addEventListener("click", () => {
+          document.querySelectorAll("[data-media]").forEach((item) => {
+            item.setAttribute("aria-pressed", String(item === button));
+          });
+          const shot = media[button.dataset.media];
+          document.getElementById("still").src = shot.still;
+          document.getElementById("still").alt = shot.title + "首帧";
+          document.getElementById("voice").src = shot.voice;
+          document.getElementById("media-title").textContent = shot.title;
+          document.getElementById("media-copy").textContent = shot.copy;
+        });
+      });
+      paintBoard();
+    </script>
+  </body>
+</html>

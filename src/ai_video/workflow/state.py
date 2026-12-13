@@ -5,7 +5,6 @@ from typing import Annotated, NotRequired, TypedDict
 class GraphState(TypedDict):
     project_id: str
     workflow_run_id: str
-    brief_artifact_id: NotRequired[str]
     research_artifact_id: NotRequired[str]
     story_artifact_id: NotRequired[str]
     script_artifact_id: NotRequired[str]
