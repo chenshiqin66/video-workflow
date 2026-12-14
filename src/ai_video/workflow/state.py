@@ -44,6 +44,10 @@ class GraphState(TypedDict):
     retry_shot_id: NotRequired[str]
     # 单镜重试视频时复用已就绪的首帧图，不再提交生图任务。
     reuse_first_frame: NotRequired[bool]
+    # 抢救"视频已生成但审核中断丢失"的镜头：直接进 await_shot_review。
+    reconnect_review: NotRequired[bool]
+    # 一次要恢复审核入口的全部镜头（必须一次派完，避免互相覆盖）。
+    reconnect_shots: NotRequired[list[dict]]
     retry_shot_number: NotRequired[int]
     retry_media_generation: NotRequired[int]
     retry_audio_shot_id: NotRequired[str]

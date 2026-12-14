@@ -35,6 +35,8 @@ def build_shot_branch_send(
     shot_number: int,
     media_generation: int = 0,
     reuse_first_frame: bool = False,
+    reconnect_review: bool = False,
+    video_asset_id: str | None = None,
 ) -> Send:
     """构造单镜媒体子图入口。
 
@@ -55,6 +57,9 @@ def build_shot_branch_send(
             },
             # 重试视频时复用已就绪的首帧图，避免重复生图扣费。
             "reuse_first_frame": reuse_first_frame,
+            # 抢救"视频已生成但中断丢失"的镜头：直接进审核，不跑媒体节点。
+            "reconnect_review": reconnect_review,
+            "video_asset_id": video_asset_id,
         },
     )
 
@@ -149,6 +154,36 @@ def route_shot_retry(state: GraphState) -> list[Send] | str:
     ]
 
 
+def route_review_reconnect(state: GraphState) -> list[Send] | str:
+    """把所有丢失审核中断的镜头一次性重新派到 await_shot_review。
+
+    必须一次派完：update_state 会清掉父图全部待执行任务，
+    分批派会互相覆盖，最后只剩一支。
+    """
+    entries = state.get("reconnect_shots") or []
+    sends: list[Send] = []
+    for item in entries:
+        shot_id = item.get("shot_id")
+        shot_number = item.get("shot_number")
+        video_asset_id = item.get("video_asset_id")
+        if not shot_id or not shot_number or not video_asset_id:
+            continue
+        sends.append(
+            build_shot_branch_send(
+                project_id=state["project_id"],
+                workflow_run_id=state["workflow_run_id"],
+                storyboard_artifact_id=state.get("storyboard_artifact_id", ""),
+                shot_id=str(shot_id),
+                shot_number=int(shot_number),
+                media_generation=int(item.get("media_generation") or 0),
+                reuse_first_frame=True,
+                reconnect_review=True,
+                video_asset_id=str(video_asset_id),
+            )
+        )
+    return sends or END
+
+
 def _route_unless_failed(success_node: str) -> Callable[[GraphState], str]:
     def route(state: GraphState) -> str:
         if state.get("shot_failed"):
@@ -196,7 +231,17 @@ def _build_shot_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
     builder.add_node("shot_branch_done", nodes.shot_branch_done)
     builder.add_node("fail_shot_branch", nodes.fail_shot_branch)
 
-    builder.add_edge(START, "ensure_first_frame_slot")
+    def _shot_branch_entry(state: GraphState) -> str:
+        # 抢救模式：视频已存在，只需重新停在镜头审核。
+        if state.get("reconnect_review"):
+            return "await_shot_review"
+        return "ensure_first_frame_slot"
+
+    builder.add_conditional_edges(
+        START,
+        _shot_branch_entry,
+        ["ensure_first_frame_slot", "await_shot_review"],
+    )
     builder.add_edge("ensure_first_frame_slot", "submit_image_job")
     builder.add_conditional_edges(
         "submit_image_job",
@@ -287,6 +332,7 @@ def build_graph(
     builder.add_node("shot_branch", _build_shot_branch(nodes))
     builder.add_node("audio_branch", compile_audio_branch(nodes))
     builder.add_node("prepare_shot_retry", prepare_shot_retry)
+    builder.add_node("prepare_review_reconnect", prepare_shot_retry)
     builder.add_node("join_shots", nodes.join_shots)
     builder.add_node("join_audio", nodes.join_audio)
 
@@ -306,6 +352,11 @@ def build_graph(
     builder.add_conditional_edges(
         "prepare_shot_retry",
         route_shot_retry,
+        ["shot_branch", END],
+    )
+    builder.add_conditional_edges(
+        "prepare_review_reconnect",
+        route_review_reconnect,
         ["shot_branch", END],
     )
     builder.add_edge("join_shots", END)

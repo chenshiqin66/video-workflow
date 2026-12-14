@@ -2976,7 +2976,17 @@
     }
   }
 
-  function submitShotReview(decision, redoFrom) {
+  // 审核中断丢失时，后端会自动批量恢复；这里先尝试恢复一次再重试。
+  function reconnectShotReviews() {
+    if (!ctx.projectId) return Promise.resolve(false);
+    return fetch("/api/v1/projects/" + ctx.projectId + "/reconnect-shot-reviews", {
+      method: "POST"
+    })
+      .then(function (r) { return r.ok; })
+      .catch(function () { return false; });
+  }
+
+  function submitShotReview(decision, redoFrom, isRetry) {
     if (!ctx.projectId || !liveShots.length) return;
     var shot = liveShots[liveShotIndex] || {};
     if (!shot.id) return;
@@ -3011,6 +3021,13 @@
         if (window.refreshFlowNow) window.refreshFlowNow();
       })
       .catch(function (error) {
+        // 中断丢失：恢复一次审核入口后自动重试。
+        if (!isRetry && /中断|恢复/.test(error.message || "")) {
+          return reconnectShotReviews().then(function (ok) {
+            if (ok) return submitShotReview(decision, redoFrom, true);
+            if (window.__refToast) window.__refToast(error.message);
+          });
+        }
         if (window.__refToast) window.__refToast(error.message);
       })
       .then(function () {

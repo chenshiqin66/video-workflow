@@ -75,6 +75,7 @@ from ai_video.domain.services import (
     mark_run_failed,
     mark_shot_audio,
     mark_shot_status,
+    preview_video_asset_id_for_shot,
     resolve_asset_file_path,
     serialize_shot,
     set_run_stage,
@@ -1080,6 +1081,77 @@ def post_shot_review(
     )
     session.commit()
     return _review_response(review, run.id)
+
+
+@router.post("/projects/{project_id}/reconnect-shot-reviews")
+def post_reconnect_shot_reviews(
+    project_id: uuid.UUID,
+    session: SessionDep,
+    graph: GraphDep,
+):
+    """抢救：把该项目所有"视频已生成但审核中断丢失"的镜头一次恢复。
+
+    单镜 update_state 会清掉父图其他待执行任务，必须一次性派完所有镜，
+    否则恢复的镜会互相覆盖，最后只剩一个。
+    """
+    _project_or_404(session, project_id)
+    run = get_active_run(session, project_id)
+    if run is None or run.status in TERMINAL_RUN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目当前没有可恢复的运行",
+        )
+
+    entries: list[dict] = []
+    for shot in list_shots_for_project(session, project_id):
+        if shot.status != ShotStatus.AWAITING_REVIEW:
+            continue
+        # 不跳过已有中断的镜：update_state 会清空父图全部待执行任务，
+        # 必须每次都把所有待审镜一起派，否则会互相覆盖。
+        video_asset_id = preview_video_asset_id_for_shot(session, shot)
+        if video_asset_id is None:
+            continue  # 没有可审核视频，跳过
+        entries.append(
+            {
+                "shot_id": str(shot.id),
+                "shot_number": shot.shot_number,
+                "video_asset_id": str(video_asset_id),
+                "media_generation": _next_media_generation(
+                    session, run.id, shot.shot_number
+                ),
+            }
+        )
+    if not entries:
+        return {"status": "nothing_to_reconnect", "count": 0}
+
+    config = _graph_config(run.thread_id)
+    fork = graph.update_state(
+        config,
+        {"reconnect_shots": entries},
+        as_node="prepare_review_reconnect",
+    )
+    try:
+        graph.invoke(None, fork)
+    except Exception as error:
+        _persist_graph_failure(
+            session,
+            run.id,
+            error,
+            operation="reconnect_shot_reviews",
+        )
+        raise _graph_failure_response(error) from error
+
+    session.commit()
+
+    restored = [
+        item["shot_number"]
+        for item in entries
+        if _matching_shot_interrupt(
+            graph, run.thread_id, uuid.UUID(item["shot_id"])
+        )
+        is not None
+    ]
+    return {"status": "reconnected", "shots": restored}
 
 
 @router.post("/projects/{project_id}/shots/{shot_id}/trigger-video")
