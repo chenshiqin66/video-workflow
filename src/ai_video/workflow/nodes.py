@@ -2247,80 +2247,35 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         return {"audio_results": [{"shot_id": shot_id, "status": status}]}
 
     def join_shots(self, state: GraphState) -> dict:
+        """按数据库状态汇总镜头结果。
+
+        镜头改为独立线程后父图不再汇聚 shot_results，改为每镜结束时查一次库：
+        全部终结才落 shots_approved / partial_failed。
+        """
         project_id, run_id = self._ids(state)
-        results = list(state.get("shot_results") or [])
-        shot_ids = [str(item) for item in (state.get("shot_ids") or [])]
-        by_id: dict[str, str] = {}
-        for item in results:
-            by_id[str(item["shot_id"])] = str(item["status"])
         with self.session_factory() as session, session.begin():
             _, run = self._load_context(session, project_id, run_id)
-            if run.status in (
-                WorkflowRunStatus.SHOTS_APPROVED,
-                WorkflowRunStatus.PARTIAL_FAILED,
-                WorkflowRunStatus.COMPOSED,
-            ):
+            if run.status in TERMINAL_RUN_STATUSES:
                 return {}
-            db_shots: list[Shot] = []
-            for raw_id in shot_ids:
-                shot = get_shot(session, uuid.UUID(raw_id))
-                if shot is None or shot.project_id != project_id:
-                    mark_run_failed(
-                        session,
-                        run,
-                        ValueError(f"汇合镜头不存在或不属于项目：{raw_id}"),
-                        operation="join_shots",
-                    )
-                    return {}
-                db_shots.append(shot)
+            shots = list(
+                session.scalars(
+                    select(Shot)
+                    .where(Shot.project_id == project_id)
+                    .order_by(Shot.shot_number)
+                )
+            )
+            if not shots:
+                return {}
             active = {
                 ShotStatus.PENDING,
                 ShotStatus.GENERATING,
                 ShotStatus.AWAITING_REVIEW,
                 ShotStatus.REJECTED,
             }
-            # 单镜重试只汇合一支镜头，其余镜此时可能仍停在镜头审（awaiting_review）。
-            # 这种情况下不要求全部镜头终结，也不改运行整体终态，只回报这一镜的结果。
-            retry_shot_id = str(state.get("retry_shot_id") or "")
-            if retry_shot_id:
-                target = next(
-                    (item for item in db_shots if str(item.id) == retry_shot_id),
-                    None,
-                )
-                if target is None:
-                    mark_run_failed(
-                        session,
-                        run,
-                        ValueError(f"重试镜头不在本次物化列表：{retry_shot_id}"),
-                        operation="join_shots",
-                    )
-                    return {}
-                append_event(
-                    session,
-                    project_id=project_id,
-                    workflow_run_id=run_id,
-                    event_type="shot_retry_joined",
-                    payload_json={
-                        "shot_id": retry_shot_id,
-                        "status": by_id.get(retry_shot_id),
-                    },
-                )
+            if any(shot.status in active for shot in shots):
                 return {}
-            mismatched = set(by_id) != set(shot_ids) or any(
-                shot.status in active for shot in db_shots
-            )
-            if mismatched or not shot_ids:
-                mark_run_failed(
-                    session,
-                    run,
-                    ValueError("镜头汇合结果与物化列表不一致"),
-                    operation="join_shots",
-                )
-                return {}
-            statuses = {by_id[str(shot.id)] for shot in db_shots}
-            if statuses == {"approved"} and all(
-                shot.status == ShotStatus.APPROVED for shot in db_shots
-            ):
+            statuses = {shot.status.value for shot in shots}
+            if statuses == {ShotStatus.APPROVED.value}:
                 terminal = WorkflowRunStatus.SHOTS_APPROVED
                 stage = "shots_approved"
                 event_type = "shots_approved"
@@ -2342,42 +2297,48 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 project_id=project_id,
                 workflow_run_id=run_id,
                 event_type=event_type,
-                payload_json={"shot_results": results},
+                payload_json={
+                    "shot_statuses": {
+                        shot.shot_number: shot.status.value for shot in shots
+                    }
+                },
             )
             if terminal == WorkflowRunStatus.SHOTS_APPROVED:
                 compose_if_ready(
                     session,
                     project_id=project_id,
                     workflow_run_id=run_id,
-                    shot_ids=[shot.id for shot in db_shots],
+                    shot_ids=[shot.id for shot in shots],
                     storage_root=self.storage_root,
                     require_ready=False,
                 )
         return {}
 
     def join_audio(self, state: GraphState) -> dict:
-        """只写声音汇合事件，不改 Run 视觉终态。"""
+        """按数据库状态汇总声音结果，只写事件，不改 Run 视觉终态。"""
         project_id, run_id = self._ids(state)
-        results = list(state.get("audio_results") or [])
-        shot_ids = [str(item) for item in (state.get("shot_ids") or [])]
-        by_id: dict[str, str] = {}
-        for item in results:
-            by_id[str(item["shot_id"])] = str(item["status"])
         with self.session_factory() as session, session.begin():
             self._load_context(session, project_id, run_id)
             if self._has_event(session, run_id, "audio_ready") or self._has_event(
                 session, run_id, "audio_partial_failed"
             ):
                 return {}
-            if not shot_ids or set(by_id) != set(shot_ids):
+            shots = list(
+                session.scalars(select(Shot).where(Shot.project_id == project_id))
+            )
+            if not shots:
                 return {}
-            statuses = set(by_id.values())
-            if statuses <= {"ready", "skipped"}:
+            states = {shot.audio_status.value for shot in shots}
+            if AudioStatus.PENDING.value in states or (
+                AudioStatus.GENERATING.value in states
+            ):
+                return {}
+            if states <= {AudioStatus.READY.value, AudioStatus.SKIPPED.value}:
                 event_type = "audio_ready"
-            elif "failed" in statuses and statuses <= {
-                "ready",
-                "skipped",
-                "failed",
+            elif "failed" in states and states <= {
+                AudioStatus.READY.value,
+                AudioStatus.SKIPPED.value,
+                AudioStatus.FAILED.value,
             }:
                 event_type = "audio_partial_failed"
             else:
@@ -2387,6 +2348,10 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 project_id=project_id,
                 workflow_run_id=run_id,
                 event_type=event_type,
-                payload_json={"audio_results": results},
+                payload_json={
+                    "audio_statuses": {
+                        shot.shot_number: shot.audio_status.value for shot in shots
+                    }
+                },
             )
         return {}

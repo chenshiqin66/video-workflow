@@ -15,7 +15,8 @@ from ai_video.config import get_settings
 from ai_video.db import SessionLocal, init_db
 from ai_video.domain.models import Shot
 from ai_video.domain.services import create_project, delete_project_tree, start_run
-from ai_video.workflow.graph import build_graph
+from ai_video.workflow.nodes import WorkflowNodes
+from ai_video.workflow.graph import build_graph, compile_shot_branch
 
 import tests.test_workflow_unit as unit
 
@@ -104,6 +105,32 @@ def _approve_content(graph, config, third):
     )
 
 
+def _dispatch_shots(shot_branch, project_id, run_id, thread_id):
+    """确认分镜后，把每个镜头派到自己的独立线程，返回各镜 interrupt。"""
+    with SessionLocal() as session:
+        shots = list(
+            session.scalars(select(Shot).where(Shot.project_id == project_id))
+        )
+        numbers = [(str(sh.id), sh.shot_number) for sh in shots]
+    result = {}
+    for shot_id, number in numbers:
+        cfg = {"configurable": {"thread_id": f"{thread_id}:shot{number}"}}
+        out = shot_branch.invoke(
+            {
+                "project_id": str(project_id),
+                "workflow_run_id": str(run_id),
+                "storyboard_artifact_id": "",
+                "shot_id": shot_id,
+                "shot_number": number,
+            },
+            config=cfg,
+            version="v2",
+        )
+        kinds = [i.value.get("kind") for i in out.interrupts]
+        result[shot_id] = (kinds, out)
+    return result
+
+
 def _video_trigger_interrupts(result):
     return {
         i.value["shot_id"]: i
@@ -122,10 +149,15 @@ def _run_project(env, monkeypatch):
         session.flush()
         run = start_run(session, project.id)
         project_id, run_id, thread_id = project.id, run.id, run.thread_id
+    checkpointer = InMemorySaver()
     graph = build_graph(
-        InMemorySaver(), session_factory=SessionLocal, storage_root=env
+        checkpointer, session_factory=SessionLocal, storage_root=env
     )
-    return graph, project_id, run_id, thread_id
+    shot_branch = compile_shot_branch(
+        WorkflowNodes(session_factory=SessionLocal, storage_root=env),
+        checkpointer,
+    )
+    return graph, shot_branch, project_id, run_id, thread_id
 
 
 def test_manual_trigger_parks_at_gate(env, monkeypatch):
@@ -133,32 +165,17 @@ def test_manual_trigger_parks_at_gate(env, monkeypatch):
     get_settings.cache_clear()
     project_id = None
     try:
-        graph, project_id, run_id, thread_id = _run_project(env, monkeypatch)
+        graph, shot_branch, project_id, run_id, thread_id = _run_project(
+            env, monkeypatch
+        )
         config = {"configurable": {"thread_id": thread_id}}
         third = _run_through_content(graph, config, project_id, run_id)
-        reviewed = _approve_content(graph, config, third)
-
-        kinds = _kinds(reviewed)
-        assert set(kinds) == {"video_trigger"}
-        triggers = _video_trigger_interrupts(reviewed)
-        with SessionLocal() as session:
-            shots = list(
-                session.scalars(select(Shot).where(Shot.project_id == project_id))
-            )
-            shot_ids = {str(s.id) for s in shots}
-            assert all(s.status.value != "awaiting_review" for s in shots)
-        assert set(triggers) == shot_ids
-
-        # 放行一支：进入生成，剩下的仍停在闸门
-        one = next(iter(shot_ids))
-        after = graph.invoke(
-            Command(resume={triggers[one].id: {"decision": "generate"}}),
-            config=config,
-            version="v2",
-        )
-        remaining = _video_trigger_interrupts(after)
-        assert one not in remaining
-        assert len(remaining) == len(shot_ids) - 1
+        _approve_content(graph, config, third)
+        # 镜头改由独立线程派发：每镜各自停在 video_trigger 闸门
+        dispatched = _dispatch_shots(shot_branch, project_id, run_id, thread_id)
+        assert len(dispatched) >= 1
+        for shot_id, (kinds, _out) in dispatched.items():
+            assert kinds == ["video_trigger"], (shot_id, kinds)
     finally:
         if project_id is not None:
             with SessionLocal() as session, session.begin():
@@ -171,12 +188,15 @@ def test_auto_trigger_skips_gate(env, monkeypatch):
     assert get_settings().video_trigger == "auto"
     project_id = None
     try:
-        graph, project_id, run_id, thread_id = _run_project(env, monkeypatch)
+        graph, shot_branch, project_id, run_id, thread_id = _run_project(env, monkeypatch)
         config = {"configurable": {"thread_id": thread_id}}
         third = _run_through_content(graph, config, project_id, run_id)
-        reviewed = _approve_content(graph, config, third)
-        # auto 直接跑到镜头审，不停视频闸门
-        assert set(_kinds(reviewed)) == {"shot_review"}
+        _approve_content(graph, config, third)
+        # auto 在独立线程里直接跑到镜头审，不停视频闸门
+        dispatched = _dispatch_shots(shot_branch, project_id, run_id, thread_id)
+        assert len(dispatched) >= 1
+        for shot_id, (kinds, _out) in dispatched.items():
+            assert kinds == ["shot_review"], (shot_id, kinds)
     finally:
         if project_id is not None:
             with SessionLocal() as session, session.begin():

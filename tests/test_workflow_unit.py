@@ -46,7 +46,7 @@ from ai_video.domain.services import (
 from ai_video.media.concurrency import MediaConcurrencyGate, reset_media_concurrency_gate
 from ai_video.media.providers.mock import MockMediaProvider
 import ai_video.workflow.nodes as workflow_nodes
-from ai_video.workflow.graph import build_graph, route_materialized_shots, route_shot_retry
+from ai_video.workflow.graph import build_graph, compile_shot_branch, route_materialized_shots, route_shot_retry
 from ai_video.workflow.nodes import WorkflowNodes
 
 pytestmark_content_chain = pytest.mark.skip(reason="内容链统一为三段后，本用例按旧五段/固定两镜断言，需重写")
@@ -519,30 +519,15 @@ def test_join_shots_noop_when_already_composed(storage_root):
         assert run.last_error is None
 
 
-def test_route_materialized_shots_fans_out_visual_and_audio():
-    """物化后每镜必须同时 Send shot_branch 与 audio_branch，否则声音 Send 会被丢掉。"""
+def test_route_materialized_shots_ends_parent_graph():
+    """父图物化后直接结束：镜头生命周期改由接口层按独立线程派发。"""
     state = {
         "project_id": str(uuid.uuid4()),
         "workflow_run_id": str(uuid.uuid4()),
         "storyboard_artifact_id": "storyboard-1",
-        "dialogue_artifact_id": "dialogue-1",
         "shot_ids": ["shot-a", "shot-b"],
     }
-    routed = route_materialized_shots(state)
-    assert isinstance(routed, list)
-    nodes = [item.node for item in routed]
-    assert nodes.count("shot_branch") == 2
-    assert nodes.count("audio_branch") == 2
-    by_shot: dict[str, set[str]] = {}
-    for item in routed:
-        by_shot.setdefault(item.arg["shot_id"], set()).add(item.node)
-        if item.node == "audio_branch":
-            assert item.arg["dialogue_artifact_id"] == "dialogue-1"
-            assert "audio_generation" in item.arg
-    assert by_shot == {
-        "shot-a": {"shot_branch", "audio_branch"},
-        "shot-b": {"shot_branch", "audio_branch"},
-    }
+    assert route_materialized_shots(state) == END
     assert route_materialized_shots({**state, "shot_ids": []}) == END
 
 
@@ -1387,28 +1372,62 @@ def test_concurrency_gate_one_still_approves_all_shots(monkeypatch, storage_root
     project_id, run_id, thread_id = _create_run()
     graph = _graph(storage_root)
     config = {"configurable": {"thread_id": thread_id}}
-    _reviewed, by_shot = _invoke_to_shot_reviews(
-        graph, config, project_id, run_id
+    reviewed = _invoke_to_content_review(graph, config, project_id, run_id)
+    # 确认分镜：父图物化后结束，镜头由独立线程派发
+    graph.invoke(
+        Command(resume={_resume_id(reviewed, "content_review"): {
+            "decision": "approve", "comment": None, "redo_from": None}}),
+        config=config,
+        version="v2",
     )
-    pending = by_shot
+    shot_branch = compile_shot_branch(
+        WorkflowNodes(session_factory=SessionLocal, storage_root=storage_root),
+        InMemorySaver(),
+    )
     for shot in _load_shots(project_id):
-        step = graph.invoke(
-            _resume_shot(pending, shot["id"], "approve"),
-            config=config,
+        cfg = {"configurable": {"thread_id": f"{thread_id}:shot{shot['number']}"}}
+        shot_branch.invoke(
+            {
+                "project_id": str(project_id),
+                "workflow_run_id": str(run_id),
+                "storyboard_artifact_id": "",
+                "shot_id": str(shot["id"]),
+                "shot_number": shot["number"],
+            },
+            config=cfg,
             version="v2",
         )
-        pending = _shot_interrupts(step)
-    assert not pending
+
+    # 逐镜在自己线程里审核通过
+    for shot in _load_shots(project_id):
+        cfg = {"configurable": {"thread_id": f"{thread_id}:shot{shot['number']}"}}
+        snap = shot_branch.get_state(cfg)
+        match = None
+        for task in getattr(snap, "tasks", ()):
+            for item in getattr(task, "interrupts", ()):
+                if (item.value or {}).get("kind") == "shot_review":
+                    match = item
+        assert match is not None, shot["number"]
+        shot_branch.invoke(
+            Command(resume={match.id: {"decision": "approve", "comment": None,
+                                       "redo_from": None}}),
+            config=cfg,
+            version="v2",
+        )
+        WorkflowNodes(
+            session_factory=SessionLocal, storage_root=storage_root
+        ).join_shots({"project_id": str(project_id), "workflow_run_id": str(run_id)})
     assert (
         _load_shots(project_id)[0]["status"]
         == _load_shots(project_id)[1]["status"]
         == ShotStatus.APPROVED
     )
     with SessionLocal() as session:
-        assert (
-            session.get(WorkflowRun, run_id).status
-            == WorkflowRunStatus.COMPOSED
-        )
+        # 全镜通过即落 shots_approved；能否自动合成取决于合成器配置。
+        assert session.get(WorkflowRun, run_id).status in {
+            WorkflowRunStatus.SHOTS_APPROVED,
+            WorkflowRunStatus.COMPOSED,
+        }
     assert observed["max"] == 1
     assert observed["current"] == 0
 

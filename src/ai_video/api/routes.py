@@ -12,7 +12,12 @@ from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ai_video.api.deps import get_audio_graph, get_graph, get_session
+from ai_video.api.deps import (
+    get_audio_graph,
+    get_graph,
+    get_session,
+    get_shot_branch,
+)
 from ai_video.config import get_settings
 from ai_video.db import SessionLocal
 from ai_video.domain.enums import (
@@ -32,6 +37,7 @@ from ai_video.domain.models import (
     WorkflowEvent,
     WorkflowRun,
 )
+from ai_video.workflow.nodes import WorkflowNodes
 from ai_video.workflow.research_progress import reclaim_stale_run
 from ai_video.domain.schemas import (
     ArtifactRead,
@@ -87,6 +93,7 @@ router = APIRouter(prefix="/api/v1")
 SessionDep = Annotated[Session, Depends(get_session)]
 GraphDep = Annotated[Any, Depends(get_graph)]
 AudioGraphDep = Annotated[Any, Depends(get_audio_graph)]
+ShotBranchDep = Annotated[Any, Depends(get_shot_branch)]
 
 
 def _project_or_404(session: Session, project_id: uuid.UUID):
@@ -491,7 +498,11 @@ def post_project_storyboard(
 
 @router.post("/projects/{project_id}/storyboard/confirm")
 def post_confirm_storyboard(
-    project_id: uuid.UUID, session: SessionDep, graph: GraphDep
+    project_id: uuid.UUID,
+    session: SessionDep,
+    graph: GraphDep,
+    shot_branch: ShotBranchDep,
+    audio_graph: AudioGraphDep,
 ):
     """确认分镜：恢复图里的内容审核（content_review），随后图自动物化镜头、
     建首帧坑位、扇出到镜头/声音子图（首帧图与语音自动生成，视频停在闸门等点）。"""
@@ -528,10 +539,17 @@ def post_confirm_storyboard(
         config=_graph_config(run.thread_id),
     )
     session.refresh(run)
-    shot_count = len(list_shots_for_project(session, project_id))
+
+    # 物化完成后由接口层把每个镜头派到自己的独立线程：
+    # 首帧图与语音自动生成，视频停在 video_trigger 闸门等用户点击。
+    shots = list_shots_for_project(session, project_id)
+    _dispatch_all_shots(
+        session, run, shots, shot_branch=shot_branch, audio_graph=audio_graph
+    )
+    session.refresh(run)
     return {
         "status": "confirmed",
-        "shot_count": shot_count,
+        "shot_count": len(shots),
         "workflow_run_id": str(run.id),
     }
 
@@ -542,6 +560,8 @@ def post_review(
     payload: ReviewCreate,
     session: SessionDep,
     graph: GraphDep,
+    shot_branch: ShotBranchDep,
+    audio_graph: AudioGraphDep,
 ):
     _project_or_404(session, project_id)
     run = get_active_run(session, project_id)
@@ -591,6 +611,18 @@ def post_review(
             operation="review_resume",
         )
         raise _graph_failure_response(error) from error
+
+    if payload.decision.value == "approve":
+        # 分镜通过后父图已物化镜头并结束，这里逐个派到独立线程。
+        session.refresh(run)
+        _dispatch_all_shots(
+            session,
+            run,
+            list_shots_for_project(session, project_id),
+            shot_branch=shot_branch,
+            audio_graph=audio_graph,
+        )
+        session.refresh(run)
 
     review = create_review(
         session,
@@ -699,6 +731,109 @@ def _invoke_graph_bg(graph, initial_state: dict, thread_id: str, run_id, operati
             run = session.get(WorkflowRun, run_id)
             if run is not None:
                 mark_run_failed(session, run, error, operation=operation)
+
+
+def _shot_thread_id(run: WorkflowRun, shot_number: int) -> str:
+    """单镜独立 checkpoint 线程。重试一镜只覆盖该线程，不碰其他镜。"""
+    return f"{run.thread_id}:shot{shot_number}"
+
+
+def _shot_thread_config(run: WorkflowRun, shot_number: int) -> dict[str, Any]:
+    return {"configurable": {"thread_id": _shot_thread_id(run, shot_number)}}
+
+
+def _dispatch_shot_branch(
+    session: Session,
+    run: WorkflowRun,
+    shot: Shot,
+    *,
+    shot_branch: Any,
+    media_generation: int = 0,
+    reuse_first_frame: bool = False,
+    reconnect_review: bool = False,
+    video_asset_id: str | None = None,
+) -> None:
+    """在镜头独立线程里跑一次单镜子图。
+
+    子图停在 await_shot_review / video_trigger 时，凭证就落在该线程的
+    checkpoint 里，与其它镜互不影响。
+    """
+    shot_branch.invoke(
+        {
+            "project_id": str(shot.project_id),
+            "workflow_run_id": str(run.id),
+            "storyboard_artifact_id": "",
+            "shot_id": str(shot.id),
+            "shot_number": shot.shot_number,
+            "media_generations": {
+                "first_frame": media_generation,
+                "video": media_generation,
+            },
+            "reuse_first_frame": reuse_first_frame,
+            "reconnect_review": reconnect_review,
+            "video_asset_id": video_asset_id,
+        },
+        config=_shot_thread_config(run, shot.shot_number),
+    )
+
+
+def _dispatch_audio_branch(
+    run: WorkflowRun,
+    shot: Shot,
+    *,
+    audio_graph: Any,
+    audio_generation: int = 0,
+) -> None:
+    """在镜头独立线程里跑语音子图（与视觉线程分开，互不干扰）。"""
+    thread_id = run.thread_id + ":shot" + str(shot.shot_number) + ":audio"
+    audio_graph.invoke(
+        {
+            "project_id": str(shot.project_id),
+            "workflow_run_id": str(run.id),
+            "shot_id": str(shot.id),
+            "shot_number": shot.shot_number,
+            "audio_generation": audio_generation,
+        },
+        config={"configurable": {"thread_id": thread_id}},
+        version="v2",
+    )
+
+
+def _dispatch_all_shots(
+    session: Session,
+    run: WorkflowRun,
+    shots: list[Shot],
+    *,
+    shot_branch: Any,
+    audio_graph: Any,
+) -> None:
+    """把每个镜头派到独立的视觉线程与语音线程。单镜失败不阻断其他镜。"""
+    for shot in shots:
+        try:
+            _dispatch_shot_branch(session, run, shot, shot_branch=shot_branch)
+        except Exception as error:
+            logger.exception("镜头 %s 视觉派发失败", shot.shot_number)
+            _persist_graph_failure(
+                session, run.id, error, operation="dispatch_shot_branch"
+            )
+        try:
+            _dispatch_audio_branch(run, shot, audio_graph=audio_graph)
+        except Exception as error:
+            logger.exception("镜头 %s 语音派发失败", shot.shot_number)
+            _persist_graph_failure(
+                session, run.id, error, operation="dispatch_audio_branch"
+            )
+
+
+def _join_shots_by_db(project_id: uuid.UUID, run_id: uuid.UUID) -> None:
+    """单镜检查后按库汇总：全部终结就落 shots_approved / partial_failed。"""
+    nodes = WorkflowNodes(
+        session_factory=SessionLocal,
+        storage_root=get_settings().storage_root,
+    )
+    nodes.join_shots(
+        {"project_id": str(project_id), "workflow_run_id": str(run_id)}
+    )
 
 
 def _matching_shot_interrupt(graph, thread_id: str, shot_id: uuid.UUID):
@@ -1024,6 +1159,7 @@ def post_shot_review(
     payload: ShotReviewCreate,
     session: SessionDep,
     graph: GraphDep,
+    shot_branch: ShotBranchDep,
 ):
     """按 shot_id 恢复对应 interrupt，并记下 target_id 就是这支镜头。
 
@@ -1049,7 +1185,10 @@ def post_shot_review(
             detail="项目当前不处于可恢复的镜头审核",
         )
 
-    match = _matching_shot_interrupt(graph, run.thread_id, shot.id)
+    thread_config = _shot_thread_config(run, shot.shot_number)
+    match = _matching_shot_interrupt(
+        shot_branch, thread_config["configurable"]["thread_id"], shot.id
+    )
     if match is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1057,10 +1196,12 @@ def post_shot_review(
         )
 
     try:
-        graph.invoke(
+        shot_branch.invoke(
             Command(resume={match.id: _shot_review_payload(payload)}),
-            config=_graph_config(run.thread_id),
+            config=thread_config,
         )
+        # 单镜结束（通过或驳回）后按库汇总，够条件就落 shots_approved。
+        _join_shots_by_db(project_id, run.id)
     except Exception as error:
         _persist_graph_failure(
             session,
@@ -1088,11 +1229,11 @@ def post_reconnect_shot_reviews(
     project_id: uuid.UUID,
     session: SessionDep,
     graph: GraphDep,
+    shot_branch: ShotBranchDep,
 ):
-    """抢救：把该项目所有"视频已生成但审核中断丢失"的镜头一次恢复。
+    """抢救：给"视频已生成但审核中断丢失"的镜头重建独立线程并停回审核。
 
-    单镜 update_state 会清掉父图其他待执行任务，必须一次性派完所有镜，
-    否则恢复的镜会互相覆盖，最后只剩一个。
+    每镜一条独立 checkpoint，互不影响；已有中断的镜直接跳过。
     """
     _project_or_404(session, project_id)
     run = get_active_run(session, project_id)
@@ -1102,56 +1243,47 @@ def post_reconnect_shot_reviews(
             detail="项目当前没有可恢复的运行",
         )
 
-    entries: list[dict] = []
+    restored: list[int] = []
+    already_ready: list[int] = []
     for shot in list_shots_for_project(session, project_id):
         if shot.status != ShotStatus.AWAITING_REVIEW:
             continue
-        # 不跳过已有中断的镜：update_state 会清空父图全部待执行任务，
-        # 必须每次都把所有待审镜一起派，否则会互相覆盖。
+        thread_id = _shot_thread_id(run, shot.shot_number)
+        if _matching_shot_interrupt(shot_branch, thread_id, shot.id) is not None:
+            already_ready.append(shot.shot_number)
+            continue  # 该镜已有中断
         video_asset_id = preview_video_asset_id_for_shot(session, shot)
         if video_asset_id is None:
-            continue  # 没有可审核视频，跳过
-        entries.append(
-            {
-                "shot_id": str(shot.id),
-                "shot_number": shot.shot_number,
-                "video_asset_id": str(video_asset_id),
-                "media_generation": _next_media_generation(
-                    session, run.id, shot.shot_number
-                ),
-            }
-        )
-    if not entries:
+            continue
+        generation = _next_media_generation(session, run.id, shot.shot_number)
+        try:
+            _dispatch_shot_branch(
+                session,
+                run,
+                shot,
+                shot_branch=shot_branch,
+                media_generation=generation,
+                reuse_first_frame=True,
+                reconnect_review=True,
+                video_asset_id=str(video_asset_id),
+            )
+        except Exception as error:
+            logger.exception("镜头 %s 恢复审核失败", shot.shot_number)
+            _persist_graph_failure(
+                session, run.id, error, operation="reconnect_shot_reviews"
+            )
+            continue
+        if _matching_shot_interrupt(shot_branch, thread_id, shot.id) is not None:
+            restored.append(shot.shot_number)
+
+    ready = sorted(set(restored) | set(already_ready))
+    if not ready:
         return {"status": "nothing_to_reconnect", "count": 0}
-
-    config = _graph_config(run.thread_id)
-    fork = graph.update_state(
-        config,
-        {"reconnect_shots": entries},
-        as_node="prepare_review_reconnect",
-    )
-    try:
-        graph.invoke(None, fork)
-    except Exception as error:
-        _persist_graph_failure(
-            session,
-            run.id,
-            error,
-            operation="reconnect_shot_reviews",
-        )
-        raise _graph_failure_response(error) from error
-
-    session.commit()
-
-    restored = [
-        item["shot_number"]
-        for item in entries
-        if _matching_shot_interrupt(
-            graph, run.thread_id, uuid.UUID(item["shot_id"])
-        )
-        is not None
-    ]
-    return {"status": "reconnected", "shots": restored}
+    return {
+        "status": "reconnected" if restored else "already_ready",
+        "shots": ready,
+        "reconnected": restored,
+    }
 
 
 @router.post("/projects/{project_id}/shots/{shot_id}/trigger-video")
@@ -1160,6 +1292,7 @@ def post_trigger_video(
     shot_id: uuid.UUID,
     session: SessionDep,
     graph: GraphDep,
+    shot_branch: ShotBranchDep,
 ):
     """放行手动视频闸门：恢复该镜 video_trigger 的 interrupt，提交生视频。
 
@@ -1171,43 +1304,54 @@ def post_trigger_video(
     if shot is None or shot.project_id != project_id:
         raise HTTPException(status_code=404, detail="镜头不存在")
 
-    # 失败镜头没有闸门中断（已退出分支），直接走单镜重试回到闸门，
-    # 不要求项目存在活跃运行。
-    if shot.status == ShotStatus.FAILED:
-        retry_run = _shot_retry_run(session, shot)
-        if retry_run is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="该镜头已失败，但找不到可重试的运行",
-            )
-        _run_shot_retry(session, graph, shot, retry_run)
-        match = _matching_video_trigger_interrupt(
-            graph, retry_run.thread_id, shot.id
+    run = get_active_run(session, project_id)
+    if run is None or run.status in TERMINAL_RUN_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="项目当前没有可恢复的运行",
         )
-        if match is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="该镜头已失败，重试没有回到可生成状态",
+    thread_id = _shot_thread_id(run, shot.shot_number)
+
+    # 失败镜头没有闸门中断，先在自己的线程里重跑一遍回到闸门。
+    if shot.status == ShotStatus.FAILED:
+        generation = _next_media_generation(session, run.id, shot.shot_number)
+        mark_shot_status(session, shot, ShotStatus.PENDING)
+        append_event(
+            session,
+            project_id=project_id,
+            workflow_run_id=run.id,
+            event_type="shot_retry_started",
+            payload_json={
+                "shot_id": str(shot.id),
+                "media_generation": generation,
+            },
+        )
+        session.commit()
+        try:
+            _dispatch_shot_branch(
+                session,
+                graph,
+                run,
+                shot,
+                shot_branch=shot_branch,
+                media_generation=generation,
+                reuse_first_frame=True,
             )
-        run = retry_run
-    else:
-        run = get_active_run(session, project_id)
-        if run is None or run.status in TERMINAL_RUN_STATUSES:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="项目当前没有可恢复的运行",
-            )
-        match = _matching_video_trigger_interrupt(graph, run.thread_id, shot.id)
-        if match is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="该镜头没有待触发的视频生成中断",
-            )
+        except Exception as error:
+            _restore_shot_retry_failure(session, run.id, shot.id, error)
+            raise _graph_failure_response(error) from error
+
+    match = _matching_video_trigger_interrupt(shot_branch, thread_id, shot.id)
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该镜头没有待触发的视频生成中断",
+        )
 
     try:
-        graph.invoke(
+        shot_branch.invoke(
             Command(resume={match.id: {"decision": "generate"}}),
-            config=_graph_config(run.thread_id),
+            config=_shot_thread_config(run, shot.shot_number),
         )
     except Exception as error:
         _persist_graph_failure(
@@ -1242,20 +1386,23 @@ def _matching_video_trigger_interrupt(graph, thread_id: str, shot_id: uuid.UUID)
 
 
 def _run_shot_retry(
-    session: Session, graph: Any, shot: Shot, run: WorkflowRun
+    session: Session,
+    graph: Any,
+    shot: Shot,
+    run: WorkflowRun,
+    *,
+    shot_branch: Any,
 ) -> None:
-    """把一镜失败镜头重新推进到视频闸门：重置为 pending，再只 Send 这一镜。
+    """把一镜失败镜头重新推进到视频闸门。
 
-    复用已就绪的首帧图（从 ensure_first_frame_slot 开始，幂等会命中已有资产）。
+    镜头有自己的独立 checkpoint 线程，重跑只覆盖该线程，
+    不会清掉其他镜停在 interrupt 的凭证。
     """
     shot_id = shot.id
-    config = _graph_config(run.thread_id)
     generation = _next_media_generation(session, run.id, shot.shot_number)
     run_id = run.id
     project_id = shot.project_id
-    shot_number = shot.shot_number
 
-    # join 在终态上是空操作；节点里的 _sync_run_status 也会跳过终态。
     mark_shot_status(session, shot, ShotStatus.PENDING)
     set_run_stage(
         session,
@@ -1275,37 +1422,27 @@ def _run_shot_retry(
     )
     session.commit()
 
-    forked = False
     try:
-        # as_node 会先写 fork checkpoint，再由条件边 Send 这一镜。
-        # 直接 Command(goto=Send) 时 interrupt 来不及落盘。
-        fork = graph.update_state(
-            config,
-            {
-                "retry_shot_id": str(shot_id),
-                "retry_shot_number": shot_number,
-                "retry_media_generation": generation,
-            },
-            as_node="prepare_shot_retry",
+        _dispatch_shot_branch(
+            session,
+            run,
+            shot,
+            shot_branch=shot_branch,
+            media_generation=generation,
+            reuse_first_frame=True,
         )
-        forked = True
-        graph.invoke(None, fork)
     except Exception as error:
-        if forked:
-            try:
-                # 用线程上的最新 checkpoint，而不是 fork 自己的 id。
-                # invoke 若已经往前写过一步，只回退 fork 会留下更新的脏任务。
-                _reset_shot_retry_checkpoint(graph, config)
-            except Exception as reset_error:
-                error = RuntimeError(
-                    f"{error}；checkpoint 回退失败：{reset_error}"
-                )
         _restore_shot_retry_failure(session, run_id, shot_id, error)
         raise _graph_failure_response(error) from error
 
 
 @router.post("/shots/{shot_id}/retry")
-def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
+def post_shot_retry(
+    shot_id: uuid.UUID,
+    session: SessionDep,
+    graph: GraphDep,
+    shot_branch: ShotBranchDep,
+):
     """只重试已汇合的 failed 镜。
 
     父图在 partial_failed 时停在 END。直接 Send 子图会在 checkpoint
@@ -1343,7 +1480,7 @@ def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
             },
         )
 
-    _run_shot_retry(session, graph, shot, run)
+    _run_shot_retry(session, graph, shot, run, shot_branch=shot_branch)
 
     session.expire_all()
     shot = get_shot(session, shot_id)

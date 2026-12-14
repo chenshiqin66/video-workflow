@@ -92,35 +92,14 @@ def build_audio_branch_send(
     return Send("audio_branch", payload)
 
 
-def route_materialized_shots(state: GraphState) -> list[Send] | str:
-    """每镜同时派发 shot_branch 与 audio_branch。空列表结束，不进入汇合。"""
-    shot_ids = state.get("shot_ids") or []
-    if not shot_ids:
-        return END
-    storyboard_artifact_id = state.get("storyboard_artifact_id", "")
-    dialogue_artifact_id = state.get("dialogue_artifact_id", "")
-    sends: list[Send] = []
-    for number, shot_id in enumerate(shot_ids, start=1):
-        sends.append(
-            build_shot_branch_send(
-                project_id=state["project_id"],
-                workflow_run_id=state["workflow_run_id"],
-                storyboard_artifact_id=storyboard_artifact_id,
-                shot_id=shot_id,
-                shot_number=number,
-            )
-        )
-        sends.append(
-            build_audio_branch_send(
-                project_id=state["project_id"],
-                workflow_run_id=state["workflow_run_id"],
-                dialogue_artifact_id=dialogue_artifact_id,
-                shot_id=shot_id,
-                shot_number=number,
-                shot_ids=list(shot_ids),
-            )
-        )
-    return sends
+def route_materialized_shots(state: GraphState) -> str:
+    """物化完成后父图结束。
+
+    镜头生命周期改由接口层按独立线程派发（``{thread_id}:shot{n}``），
+    父图不再承载镜头分支，避免 update_state 清掉其他镜的 interrupt。
+    """
+    del state
+    return END
 
 
 def prepare_shot_retry(state: GraphState) -> dict:
@@ -210,13 +189,16 @@ def _route_unless_audio_failed(success_node: str) -> Callable[[GraphState], str]
     return route
 
 
-def _build_shot_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
+def compile_shot_branch(
+    nodes: WorkflowNodes, checkpointer: Any = None
+) -> CompiledStateGraph:
     """单镜媒体子图。
 
-    LangGraph 1.2 的父图通道是 LastValue：多条 Send 链同时写 shot_id / job id
-    会 InvalidUpdate。并且静态边不会被 Command(goto) 取消，兄弟分支还停在
-    interrupt 时，父图上的重跑 goto 会被丢掉。子图把局部状态隔离开，只把
-    shot_results 交回父图。入口仍是 ensure_first_frame_slot。
+    每个镜头用它自己的 thread 独立 invoke（``{run_thread_id}:shot{n}``），
+    checkpoint 各自独立：重试某一镜只覆盖该镜的 checkpoint，不会清掉
+    其他镜停在 interrupt 的凭证。
+
+    不带 checkpointer 时仅用于测试；生产一律传 PostgresSaver。
     """
     builder = StateGraph(GraphState, output_schema=ShotBranchOutput)
     builder.add_node("ensure_first_frame_slot", nodes.ensure_first_frame_slot)
@@ -268,7 +250,9 @@ def _build_shot_branch(nodes: WorkflowNodes) -> CompiledStateGraph:
     )
     builder.add_edge("shot_branch_done", END)
     builder.add_edge("fail_shot_branch", END)
-    return builder.compile()
+    if checkpointer is None:
+        return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 def compile_audio_branch(
@@ -329,12 +313,6 @@ def build_graph(
     builder.add_node("storyboard", nodes.storyboard)
     builder.add_node("await_content_review", nodes.await_content_review)
     builder.add_node("materialize_all_shots", nodes.materialize_all_shots)
-    builder.add_node("shot_branch", _build_shot_branch(nodes))
-    builder.add_node("audio_branch", compile_audio_branch(nodes))
-    builder.add_node("prepare_shot_retry", prepare_shot_retry)
-    builder.add_node("prepare_review_reconnect", prepare_shot_retry)
-    builder.add_node("join_shots", nodes.join_shots)
-    builder.add_node("join_audio", nodes.join_audio)
 
     builder.add_edge(START, "create_or_load_context")
     builder.add_edge("create_or_load_context", "research")
@@ -342,23 +320,5 @@ def build_graph(
     builder.add_edge("voiceover", "await_script_review")
     builder.add_edge("storyboard", "await_content_review")
     builder.add_edge("await_content_review", "materialize_all_shots")
-    builder.add_conditional_edges(
-        "materialize_all_shots",
-        route_materialized_shots,
-        ["shot_branch", "audio_branch", END],
-    )
-    builder.add_edge("shot_branch", "join_shots")
-    builder.add_edge("audio_branch", "join_audio")
-    builder.add_conditional_edges(
-        "prepare_shot_retry",
-        route_shot_retry,
-        ["shot_branch", END],
-    )
-    builder.add_conditional_edges(
-        "prepare_review_reconnect",
-        route_review_reconnect,
-        ["shot_branch", END],
-    )
-    builder.add_edge("join_shots", END)
-    builder.add_edge("join_audio", END)
+    builder.add_edge("materialize_all_shots", END)
     return builder.compile(checkpointer=checkpointer)

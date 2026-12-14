@@ -1313,12 +1313,12 @@ def test_shot_retry_invoke_failure_restores_partial_failed():
         seeded = _seed_partial_failed_shot(client)
         with (
             patch.object(
-                app.state.graph,
+                app.state.shot_branch,
                 "update_state",
                 return_value={"configurable": {"thread_id": "fork"}},
             ),
             patch.object(
-                app.state.graph,
+                app.state.shot_branch,
                 "invoke",
                 side_effect=RuntimeError("模拟重试失败"),
             ),
@@ -1337,12 +1337,12 @@ def test_shot_retry_invoke_failure_restores_partial_failed():
 
         with (
             patch.object(
-                app.state.graph,
+                app.state.shot_branch,
                 "update_state",
                 return_value={"configurable": {"thread_id": "fork"}},
             ),
             patch.object(
-                app.state.graph,
+                app.state.shot_branch,
                 "invoke",
                 side_effect=RuntimeError("再次失败"),
             ),

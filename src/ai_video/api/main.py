@@ -12,7 +12,12 @@ from ai_video.api.shot_routes import router as shot_router
 from ai_video.config import get_settings
 from ai_video.db import SessionLocal, init_db
 from ai_video.workflow.research_progress import fail_interrupted_runs
-from ai_video.workflow.graph import build_graph, compile_audio_branch, make_checkpointer
+from ai_video.workflow.graph import (
+    build_graph,
+    compile_audio_branch,
+    compile_shot_branch,
+    make_checkpointer,
+)
 from ai_video.workflow.nodes import WorkflowNodes
 
 
@@ -29,6 +34,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.checkpointer = checkpointer
         app.state.graph = build_graph(checkpointer)
         app.state.audio_graph = compile_audio_branch(
+            WorkflowNodes(
+                session_factory=SessionLocal,
+                storage_root=settings.storage_root,
+            ),
+            checkpointer,
+        )
+        # 单镜独立线程：每个镜头一条 checkpoint，重试互不影响。
+        app.state.shot_branch = compile_shot_branch(
             WorkflowNodes(
                 session_factory=SessionLocal,
                 storage_root=settings.storage_root,

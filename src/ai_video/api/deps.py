@@ -15,4 +15,7 @@ def get_audio_graph(request: Request) -> Any:
     return request.app.state.audio_graph
 
 
-__all__ = ["get_audio_graph", "get_graph", "get_session"]
+def get_shot_branch(request: Request) -> Any:
+    """获取独立编译的单镜媒体子图，供镜头独立线程使用。"""
+    return request.app.state.shot_branch
+__all__ = ["get_audio_graph", "get_graph", "get_shot_branch", "get_session"]

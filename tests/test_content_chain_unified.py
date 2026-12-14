@@ -162,10 +162,9 @@ def test_three_gates_then_fanout(env):
                 session.scalars(select(Shot).where(Shot.project_id == project_id))
             )
             assert len(shots) >= 1
-        # 视频闸门 manual：每镜各停一个 video_trigger
-        kinds4 = _kinds(fourth)
-        assert kinds4 and set(kinds4) == {"video_trigger"}
-        assert len(kinds4) == len(shots)
+        # 镜头生命周期改由接口层按独立线程派发，父图确认分镜后即结束。
+        # 这里只验证物化结果；镜头闸门在各镜自己的线程里。
+        assert not _kinds(fourth), "父图应在物化后结束，不再持有镜头中断"
     finally:
         if project_id is not None:
             with SessionLocal() as session, session.begin():
