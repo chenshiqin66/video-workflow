@@ -19,8 +19,9 @@ from sqlalchemy.orm import Session
 from ai_video.api.deps import get_session
 from ai_video.config import get_settings
 from ai_video.db import SessionLocal
-from ai_video.domain.models import LibraryItem, Project, Shot, ShotReference
-from ai_video.domain.services import resolve_asset_file_path
+from ai_video.domain.enums import MediaType, ReferenceSlotStatus, ShotStatus
+from ai_video.domain.models import Asset, LibraryItem, Project, ReferenceSlot, Shot
+from ai_video.domain.services import create_asset, resolve_asset_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -81,53 +82,83 @@ def _slot_or_400(slot: str) -> None:
         raise HTTPException(status_code=404, detail="未知坑位")
 
 
-def _read_image(item: ShotReference) -> dict[str, Any]:
+def _read_image(shot: Shot, slot: ReferenceSlot, asset: Asset) -> dict[str, Any]:
     return {
-        "id": item.id,
-        "filename": item.filename,
-        "mime_type": item.mime_type,
-        "size_bytes": item.size_bytes,
-        "source": item.source,
-        # ?v=图片id：坑位覆盖后 id 变化，URL 随之变化，绕开浏览器对同路径旧图的缓存。
+        "id": asset.id,
+        "filename": Path(asset.storage_uri).name,
+        "mime_type": asset.mime_type or "image/png",
+        "size_bytes": 0,
+        "source": "slot",
+        # ?v=资产id：坑位覆盖后资产变化，URL 随之变化，绕开浏览器缓存。
         "file_url": (
-            f"/api/v1/projects/{item.project_id}/shots/{item.shot_number}"
-            f"/references/{item.slot}/file?v={item.id.hex}"
+            f"/api/v1/projects/{shot.project_id}/shots/{shot.shot_number}"
+            f"/references/{slot.slot_type}/file?v={asset.id.hex}"
         ),
     }
 
 
-def _get_slot_item(
-    session: Session, project_id: uuid.UUID, shot_number: int, slot: str
-) -> ShotReference | None:
+def _get_shot(
+    session: Session, project_id: uuid.UUID, shot_number: int
+) -> Shot | None:
     return session.scalar(
-        select(ShotReference).where(
-            ShotReference.project_id == project_id,
-            ShotReference.shot_number == shot_number,
-            ShotReference.slot == slot,
-        )
-    )
-
-
-def _shot_exists(session: Session, project_id: uuid.UUID, shot_number: int) -> bool:
-    """分镜可能还没物化成 Shot 行，允许 1..MAX 的镜号。"""
-    row = session.scalar(
         select(Shot).where(
             Shot.project_id == project_id, Shot.shot_number == shot_number
         )
     )
-    if row is not None:
-        return True
-    return 1 <= shot_number <= get_settings().max_shots_per_project
 
 
-def _clear_slot_file(session: Session, item: ShotReference) -> None:
-    path = resolve_asset_file_path(get_settings().storage_root, item.storage_uri)
-    if path is not None:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            logger.warning("参考图文件删除失败: %s", path)
-    session.delete(item)
+def _ensure_shot(
+    session: Session, project_id: uuid.UUID, shot_number: int
+) -> Shot:
+    """取镜头，没有就建一条 pending 占位镜，供坑位挂图。"""
+    shot = _get_shot(session, project_id, shot_number)
+    if shot is not None:
+        return shot
+    if not 1 <= shot_number <= get_settings().max_shots_per_project:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    shot = Shot(
+        id=uuid.uuid4(),
+        project_id=project_id,
+        shot_number=shot_number,
+        status=ShotStatus.PENDING,
+        sort_order=shot_number,
+    )
+    session.add(shot)
+    session.flush()
+    return shot
+
+
+def _get_slot(
+    session: Session, shot_id: uuid.UUID, slot: str
+) -> ReferenceSlot | None:
+    return session.scalar(
+        select(ReferenceSlot).where(
+            ReferenceSlot.shot_id == shot_id,
+            ReferenceSlot.slot_type == slot,
+        )
+    )
+
+
+def _slot_asset(session: Session, slot: ReferenceSlot | None) -> Asset | None:
+    if slot is None or slot.selected_asset_id is None:
+        return None
+    return session.get(Asset, slot.selected_asset_id)
+
+
+def _clear_slot(session: Session, slot: ReferenceSlot, shot: Shot) -> None:
+    """清空坑位：删资产文件与 Asset 行，坑位置回 missing。"""
+    asset = _slot_asset(session, slot)
+    if asset is not None:
+        path = resolve_asset_file_path(get_settings().storage_root, asset.storage_uri)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("参考图文件删除失败: %s", path)
+        session.delete(asset)
+    slot.selected_asset_id = None
+    slot.status = ReferenceSlotStatus.MISSING
+    session.flush()
 
 
 def _store_image(
@@ -141,32 +172,43 @@ def _store_image(
     data: bytes,
     source: str,
     library_item_id: uuid.UUID | None = None,
-) -> ShotReference:
-    existing = _get_slot_item(session, project_id, shot_number, slot)
-    if existing is not None:
-        _clear_slot_file(session, existing)
-        session.flush()
+) -> tuple[Shot, ReferenceSlot, Asset]:
+    """写图：落文件 → 建 Asset → 绑到 reference_slots。"""
+    shot = _ensure_shot(session, project_id, shot_number)
+    existing = _get_slot(session, shot.id, slot)
+    if existing is not None and existing.selected_asset_id is not None:
+        _clear_slot(session, existing, shot)
+
     extension = _ALLOWED_MIME.get(mime_type) or Path(filename).suffix or ".png"
-    item = ShotReference(
-        id=uuid.uuid4(),
-        project_id=project_id,
-        shot_number=shot_number,
-        slot=slot,
-        filename=filename[:255],
-        mime_type=mime_type,
-        storage_uri=(
-            f"{project_id}/shots/shot{shot_number}/refs/{slot}/"
-            f"{uuid.uuid4().hex}{extension}"
-        ),
-        size_bytes=len(data),
-        source=source,
-        library_item_id=library_item_id,
+    relative = (
+        f"{project_id}/shots/shot{shot_number}/refs/{slot}/"
+        f"{uuid.uuid4().hex}{extension}"
     )
-    target = _refs_dir(project_id, shot_number, slot) / Path(item.storage_uri).name
+    target = _refs_dir(project_id, shot_number, slot) / Path(relative).name
     target.write_bytes(data)
-    session.add(item)
+
+    asset = create_asset(
+        session,
+        project_id=project_id,
+        media_type=MediaType.IMAGE,
+        storage_uri=relative,
+        mime_type=mime_type,
+    )
     session.flush()
-    return item
+
+    if existing is None:
+        existing = ReferenceSlot(
+            id=uuid.uuid4(),
+            project_id=project_id,
+            shot_id=shot.id,
+            slot_type=slot,
+            required=True,
+        )
+        session.add(existing)
+    existing.selected_asset_id = asset.id
+    existing.status = ReferenceSlotStatus.READY
+    session.flush()
+    return shot, existing, asset
 
 
 @router.get(
@@ -177,24 +219,24 @@ def list_shot_references(
     project_id: uuid.UUID, shot_number: int, session: SessionDep
 ):
     _project_or_404(session, project_id)
-    stored = {
-        item.slot: item
-        for item in session.scalars(
-            select(ShotReference).where(
-                ShotReference.project_id == project_id,
-                ShotReference.shot_number == shot_number,
-            )
-        ).all()
-    }
+    shot = _get_shot(session, project_id, shot_number)
+    stored: dict[str, tuple[ReferenceSlot, Asset]] = {}
+    if shot is not None:
+        for slot in session.scalars(
+            select(ReferenceSlot).where(ReferenceSlot.shot_id == shot.id)
+        ):
+            asset = _slot_asset(session, slot)
+            if asset is not None:
+                stored[slot.slot_type] = (slot, asset)
     result: list[dict[str, Any]] = []
     for key, label in REFERENCE_SLOTS:
-        item = stored.get(key)
+        hit = stored.get(key)
         result.append(
             {
                 "slot": key,
                 "label": label,
-                "filled": item is not None,
-                "image": _read_image(item) if item is not None else None,
+                "filled": hit is not None,
+                "image": _read_image(shot, hit[0], hit[1]) if hit else None,
             }
         )
     return result
@@ -213,8 +255,6 @@ async def upload_slot_reference(
 ):
     _project_or_404(session, project_id)
     _slot_or_400(slot)
-    if not _shot_exists(session, project_id, shot_number):
-        raise HTTPException(status_code=404, detail="镜头不存在")
     data = await file.read()
     if not data:
         raise HTTPException(status_code=422, detail="空文件")
@@ -226,7 +266,7 @@ async def upload_slot_reference(
             status_code=422,
             detail=f"不支持的图片类型：{file.content_type or '未知'}（仅 png/jpeg/webp/gif）",
         )
-    item = _store_image(
+    shot, slot_row, asset = _store_image(
         session,
         project_id=project_id,
         shot_number=shot_number,
@@ -236,11 +276,12 @@ async def upload_slot_reference(
         data=data,
         source="upload",
     )
+    session.commit()
     return {
         "slot": slot,
         "label": dict(REFERENCE_SLOTS)[slot],
         "filled": True,
-        "image": _read_image(item),
+        "image": _read_image(shot, slot_row, asset),
     }
 
 
@@ -261,8 +302,6 @@ def import_slot_from_library(
 ):
     _project_or_404(session, project_id)
     _slot_or_400(slot)
-    if not _shot_exists(session, project_id, shot_number):
-        raise HTTPException(status_code=404, detail="镜头不存在")
     library_item = session.get(LibraryItem, payload.library_item_id)
     if library_item is None:
         raise HTTPException(status_code=404, detail="素材不存在")
@@ -271,7 +310,7 @@ def import_slot_from_library(
     )
     if source_path is None:
         raise HTTPException(status_code=404, detail="素材文件不存在")
-    item = _store_image(
+    shot, slot_row, asset = _store_image(
         session,
         project_id=project_id,
         shot_number=shot_number,
@@ -282,11 +321,12 @@ def import_slot_from_library(
         source="library",
         library_item_id=library_item.id,
     )
+    session.commit()
     return {
         "slot": slot,
         "label": dict(REFERENCE_SLOTS)[slot],
         "filled": True,
-        "image": _read_image(item),
+        "image": _read_image(shot, slot_row, asset),
     }
 
 
@@ -301,11 +341,15 @@ def read_slot_reference_file(
     """手动管 session：响应发出前释放连接，避免流式下载期间挂住。"""
     _slot_or_400(slot)
     with SessionLocal() as session:
-        item = _get_slot_item(session, project_id, shot_number, slot)
-        if item is None:
+        shot = _get_shot(session, project_id, shot_number)
+        if shot is None:
             raise HTTPException(status_code=404, detail="参考图不存在")
-        path = resolve_asset_file_path(get_settings().storage_root, item.storage_uri)
-        mime_type = item.mime_type
+        slot_row = _get_slot(session, shot.id, slot)
+        asset = _slot_asset(session, slot_row)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="参考图不存在")
+        path = resolve_asset_file_path(get_settings().storage_root, asset.storage_uri)
+        mime_type = asset.mime_type or "image/png"
     if path is None:
         raise HTTPException(status_code=404, detail="参考图文件不存在")
     return FileResponse(
@@ -326,7 +370,9 @@ def delete_slot_reference(
     session: SessionDep,
 ):
     _slot_or_400(slot)
-    item = _get_slot_item(session, project_id, shot_number, slot)
-    if item is None:
+    shot = _get_shot(session, project_id, shot_number)
+    slot_row = _get_slot(session, shot.id, slot) if shot is not None else None
+    if shot is None or slot_row is None or slot_row.selected_asset_id is None:
         raise HTTPException(status_code=404, detail="参考图不存在")
-    _clear_slot_file(session, item)
+    _clear_slot(session, slot_row, shot)
+    session.commit()

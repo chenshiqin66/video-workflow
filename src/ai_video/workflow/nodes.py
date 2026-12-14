@@ -40,6 +40,7 @@ from ai_video.domain.models import (
 from ai_video.domain.services import (
     append_event,
     approve_content_artifacts,
+    FIRST_FRAME_SLOT_TYPE,
     bind_slot_asset,
     TERMINAL_RUN_STATUSES,
     compose_if_ready,
@@ -1323,6 +1324,44 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             raise ValueError(f"素材不存在、不属于项目或类型不是 {media_type.value}")
         return asset
 
+    def _first_frame_asset(
+        self,
+        session: Session,
+        state: GraphState,
+        project_id: uuid.UUID,
+    ) -> Asset:
+        """取本镜首帧图。state 里的 id 失效（如被删图）时回退到 reference_slots 当前值。
+
+        删除坑位图会清空 reference_slots 与 Asset，但 checkpoint 里仍保留旧的
+        first_frame_asset_id。这里以槽位现状为准，避免拿失效 id 报错。
+        """
+        raw_id = state.get("first_frame_asset_id")
+        if raw_id:
+            asset = get_asset(session, uuid.UUID(raw_id))
+            if (
+                asset is not None
+                and asset.project_id == project_id
+                and asset.media_type == MediaType.IMAGE
+            ):
+                return asset
+        # 回退：读该镜首帧坑位当前绑定的资产
+        shot = self._require_shot(session, state, project_id)
+        slot = session.scalar(
+            select(ReferenceSlot).where(
+                ReferenceSlot.shot_id == shot.id,
+                ReferenceSlot.slot_type == FIRST_FRAME_SLOT_TYPE,
+            )
+        )
+        if slot is not None and slot.selected_asset_id is not None:
+            asset = get_asset(session, slot.selected_asset_id)
+            if (
+                asset is not None
+                and asset.project_id == project_id
+                and asset.media_type == MediaType.IMAGE
+            ):
+                return asset
+        raise ValueError("首帧图缺失：坑位没有可用图片，请先在参考图里上传或重新生成")
+
     def _asset_for_job(
         self,
         session: Session,
@@ -1579,12 +1618,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
             prompt = str(artifact.content_json.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("视频提示词为空")
-            asset = self._require_asset(
-                session,
-                state.get("first_frame_asset_id"),
-                project_id,
-                MediaType.IMAGE,
-            )
+            asset = self._first_frame_asset(session, state, project_id)
             first_frame_uri = asset.storage_uri
         return self._submit_media_job(
             state,
@@ -1745,6 +1779,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 raise ValueError("缺少 first_frame_slot_id")
             slot = session.get(ReferenceSlot, uuid.UUID(slot_raw))
             shot = self._require_shot(session, state, project_id)
+            # 这里绑定的是本流程刚生成的图，必须取 state 的新 id，不走槽位回退。
             asset = self._require_asset(
                 session,
                 state.get("first_frame_asset_id"),
@@ -1776,12 +1811,7 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                     raise ValueError(f"幂等任务 {task_id} 对应了错误的 Artifact 类型")
                 return {"video_prompt_artifact_id": str(existing.id)}
 
-            asset = self._require_asset(
-                session,
-                state.get("first_frame_asset_id"),
-                project_id,
-                MediaType.IMAGE,
-            )
+            asset = self._first_frame_asset(session, state, project_id)
             storyboard_shot = self._storyboard_shot_for_video(
                 session, state, project_id, shot
             )

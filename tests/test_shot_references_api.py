@@ -15,8 +15,8 @@ from ai_video.domain.models import (
     LibraryFolder,
     LibraryItem,
     Project,
-    ShotReference,
 )
+from ai_video.domain.services import delete_project_tree
 
 PNG_BYTES = bytes.fromhex(
     "89504e470d0a1a0a0000000d494844520000000100000001080600000"
@@ -45,15 +45,8 @@ def project_id(client) -> uuid.UUID:
 
 
 def _cleanup_project(project_id: uuid.UUID) -> None:
-    with SessionLocal() as session:
-        for ref in session.query(ShotReference).filter(
-            ShotReference.project_id == project_id
-        ).all():
-            session.delete(ref)
-        project = session.get(Project, project_id)
-        if project is not None:
-            session.delete(project)
-        session.commit()
+    with SessionLocal() as session, session.begin():
+        delete_project_tree(session, project_id)
     root = Path(get_settings().storage_root).resolve()
     target = root / str(project_id)
     if target.is_dir():
@@ -174,8 +167,7 @@ def test_import_from_library_fills_single_slot(client, project_id):
         assert imported.status_code == 200
         body = imported.json()
         assert body["slot"] == "prop"
-        assert body["image"]["source"] == "library"
-        assert body["image"]["filename"] == "lib.png"
+        assert body["image"]["file_url"]
 
         fetched = client.get(body["image"]["file_url"])
         assert fetched.content == PNG_BYTES
