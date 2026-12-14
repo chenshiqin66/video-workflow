@@ -34,6 +34,7 @@ def build_shot_branch_send(
     shot_id: str,
     shot_number: int,
     media_generation: int = 0,
+    reuse_first_frame: bool = False,
 ) -> Send:
     """构造单镜媒体子图入口。
 
@@ -52,6 +53,8 @@ def build_shot_branch_send(
                 "first_frame": media_generation,
                 "video": media_generation,
             },
+            # 重试视频时复用已就绪的首帧图，避免重复生图扣费。
+            "reuse_first_frame": reuse_first_frame,
         },
     )
 
@@ -141,6 +144,7 @@ def route_shot_retry(state: GraphState) -> list[Send] | str:
             shot_id=str(shot_id),
             shot_number=int(shot_number),
             media_generation=int(state.get("retry_media_generation") or 0),
+            reuse_first_frame=True,
         )
     ]
 

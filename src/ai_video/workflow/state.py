@@ -42,6 +42,8 @@ class GraphState(TypedDict):
     dialogue_text: NotRequired[str]
     # 父图重试入口。只在 prepare_shot_retry 使用，避免和分支局部字段抢通道。
     retry_shot_id: NotRequired[str]
+    # 单镜重试视频时复用已就绪的首帧图，不再提交生图任务。
+    reuse_first_frame: NotRequired[bool]
     retry_shot_number: NotRequired[int]
     retry_media_generation: NotRequired[int]
     retry_audio_shot_id: NotRequired[str]

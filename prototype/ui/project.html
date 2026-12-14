@@ -272,6 +272,10 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
             <span id="gen-shot-label">生成镜头</span>
           </button>
+          <div class="shot-review" id="shot-review" hidden>
+            <button class="btn review-pass" type="button" id="shot-pass">通过</button>
+            <button class="btn review-reject" type="button" id="shot-reject">驳回</button>
+          </div>
         </div>
       </aside>
       <section class="col center-stage" style="position:relative">
@@ -2848,6 +2852,7 @@
     }
     paintGateCard(shotNumber, shot);
     syncGenButton(shot);
+    syncShotReview(shot);
   }
 
   function escapeText(value) {
@@ -2934,16 +2939,108 @@
     if (!genBtn || !genLabel) return;
     var gate = gateOf(shot);
     var busy = !!shot && (shot.status === "generating" || shot.status === "awaiting_review");
+    // 失败镜头可点重试：后端会把它重新推进到闸门再生视频。
     genBtn.disabled = gate === "done" || busy;
     if (gate === "done") {
       genLabel.textContent = "已生成";
     } else if (gate === "none") {
       genLabel.textContent = "先确认分镜";
+    } else if (gate === "failed") {
+      genLabel.textContent = "生成失败，点此重试";
+      genBtn.classList.add("is-failed");
     } else if (busy) {
       genLabel.textContent = "视频生成中…";
     } else {
       genLabel.textContent = "生成镜头";
     }
+    if (gate !== "failed") genBtn.classList.remove("is-failed");
+  }
+
+  // ===== 镜头审核：通过 / 驳回 =====
+  var reviewBox = document.getElementById("shot-review");
+  var shotPassBtn = document.getElementById("shot-pass");
+  var shotRejectBtn = document.getElementById("shot-reject");
+  var reviewBusy = false;
+
+  // 只有"视频已出、还没通过"的镜头显示审核按钮。
+  function syncShotReview(shot) {
+    if (!reviewBox) return;
+    var show = !!shot && !shot.approved_video_asset_id &&
+      (shot.status === "awaiting_review" || shot.status === "approved") &&
+      !!shot.preview_video_asset_id;
+    reviewBox.hidden = !show;
+    reviewBox.style.display = show ? "flex" : "none";
+    if (reviewBusy) {
+      shotPassBtn.disabled = true;
+      shotRejectBtn.disabled = true;
+    }
+  }
+
+  function submitShotReview(decision, redoFrom) {
+    if (!ctx.projectId || !liveShots.length) return;
+    var shot = liveShots[liveShotIndex] || {};
+    if (!shot.id) return;
+    var body = { shot_id: shot.id, decision: decision };
+    if (decision === "reject") {
+      body.redo_from = redoFrom;
+      var note = window.prompt("驳回意见（会写进重做的提示词）", "");
+      if (note === null) return;  // 取消
+      if (note.trim()) body.comment = note.trim();
+    }
+    reviewBusy = true;
+    shotPassBtn.disabled = true;
+    shotRejectBtn.disabled = true;
+    if (shotPassBtn) shotPassBtn.textContent = decision === "approve" ? "通过中…" : "通过";
+    if (shotRejectBtn) shotRejectBtn.textContent = decision === "reject" ? "驳回中…" : "驳回";
+
+    fetch("/api/v1/projects/" + ctx.projectId + "/shot-reviews", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          if (!r.ok) throw new Error(detailText(data) || ("审核失败（" + r.status + "）"));
+          return data;
+        });
+      })
+      .then(function () {
+        if (window.__refToast) {
+          window.__refToast(decision === "approve" ? "镜头已通过" : "已驳回，正在重做");
+        }
+        if (window.refreshFlowNow) window.refreshFlowNow();
+      })
+      .catch(function (error) {
+        if (window.__refToast) window.__refToast(error.message);
+      })
+      .then(function () {
+        reviewBusy = false;
+        shotPassBtn.disabled = false;
+        shotRejectBtn.disabled = false;
+        shotPassBtn.textContent = "通过";
+        shotRejectBtn.textContent = "驳回";
+        if (window.refreshFlowNow) window.refreshFlowNow();
+      });
+  }
+
+  if (shotPassBtn) {
+    shotPassBtn.addEventListener("click", function () {
+      if (reviewBusy) return;
+      submitShotReview("approve");
+    });
+  }
+  if (shotRejectBtn) {
+    shotRejectBtn.addEventListener("click", function () {
+      if (reviewBusy) return;
+      // 先问重做哪一步，再进提交
+      var choice = window.prompt(
+        "重做哪一步？输入 1 = 重做视频，2 = 重做首帧图（首帧会重新生图并重做视频）",
+        "1"
+      );
+      if (choice === null) return;
+      var redoFrom = String(choice).trim() === "2" ? "first_frame" : "video";
+      submitShotReview("reject", redoFrom);
+    });
   }
 
   function confirmStoryboard() {
@@ -2996,6 +3093,7 @@
       if (window.__refToast) window.__refToast("镜头" + number + "视频已生成");
       return;
     }
+    var retrying = gateOf(shot) === "failed";
     genBtn.disabled = true;
     genLabel.textContent = "提交中…";
     fetch("/api/v1/projects/" + ctx.projectId + "/shots/" + shot.id + "/trigger-video", {
@@ -3008,7 +3106,11 @@
         });
       })
       .then(function () {
-        if (window.__refToast) window.__refToast("已开始生成镜头" + number + "视频");
+        if (window.__refToast) {
+          window.__refToast(
+            retrying ? "已重试镜头" + number + "视频" : "已开始生成镜头" + number + "视频"
+          );
+        }
         if (window.refreshFlowNow) window.refreshFlowNow();
       })
       .catch(function (error) {

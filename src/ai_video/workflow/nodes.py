@@ -1591,6 +1591,21 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         project_id, _run_id = self._ids(state)
         with self.session_factory() as session, session.begin():
             shot = self._require_shot(session, state, project_id)
+            # 单镜重试（如视频生成失败后重试）不重生首帧：槽位已有图就直接复用，
+            # 避免重复扣费。驳回重做首帧时 state 不会带 retry 标记。
+            if state.get("reuse_first_frame") and not state.get("shot_revision_note"):
+                slot = session.scalar(
+                    select(ReferenceSlot).where(
+                        ReferenceSlot.shot_id == shot.id,
+                        ReferenceSlot.slot_type == FIRST_FRAME_SLOT_TYPE,
+                    )
+                )
+                if (
+                    slot is not None
+                    and slot.selected_asset_id is not None
+                    and slot.status == ReferenceSlotStatus.READY
+                ):
+                    return {"first_frame_asset_id": str(slot.selected_asset_id)}
             prompt = self._image_prompt(
                 self._shot_prompt_view(shot),
                 state.get("shot_revision_note"),
@@ -1641,6 +1656,9 @@ class WorkflowNodes(_SliceAWorkflowNodes):
         )
         raw_job_id = state.get(state_key)
         if not raw_job_id:
+            # 单镜重试复用已有首帧图时不提交任务，直接沿用已绑定的资产。
+            if kind == "image" and state.get(asset_key):
+                return {}
             raise ValueError(f"缺少 {state_key}")
         job_id = uuid.UUID(raw_job_id)
         stage = "await_image_job" if kind == "image" else "await_video_job"
@@ -2261,6 +2279,33 @@ class WorkflowNodes(_SliceAWorkflowNodes):
                 ShotStatus.AWAITING_REVIEW,
                 ShotStatus.REJECTED,
             }
+            # 单镜重试只汇合一支镜头，其余镜此时可能仍停在镜头审（awaiting_review）。
+            # 这种情况下不要求全部镜头终结，也不改运行整体终态，只回报这一镜的结果。
+            retry_shot_id = str(state.get("retry_shot_id") or "")
+            if retry_shot_id:
+                target = next(
+                    (item for item in db_shots if str(item.id) == retry_shot_id),
+                    None,
+                )
+                if target is None:
+                    mark_run_failed(
+                        session,
+                        run,
+                        ValueError(f"重试镜头不在本次物化列表：{retry_shot_id}"),
+                        operation="join_shots",
+                    )
+                    return {}
+                append_event(
+                    session,
+                    project_id=project_id,
+                    workflow_run_id=run_id,
+                    event_type="shot_retry_joined",
+                    payload_json={
+                        "shot_id": retry_shot_id,
+                        "status": by_id.get(retry_shot_id),
+                    },
+                )
+                return {}
             mismatched = set(by_id) != set(shot_ids) or any(
                 shot.status in active for shot in db_shots
             )

@@ -197,6 +197,18 @@ html:not([data-sample="hanyu"]) #panel-work .versions .ver{display:inline-flex}
   font-size:16px;font-weight:600;font-family:inherit;cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;gap:8px;
 }
+/* 镜头生成失败：按钮仍可点，但外观提示这是重试 */
+.gen.is-failed{
+  background:#b45309;box-shadow:0 8px 22px rgba(120,60,10,.4);
+}
+/* 镜头审核：视频出片后出现在「生成镜头」下方 */
+.shot-review{gap:8px;margin-top:8px}
+.shot-review .btn{flex:1;height:38px;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;border:1px solid transparent}
+.shot-review .review-pass{background:#15803d;color:#fff}
+.shot-review .review-pass:hover{background:#166534}
+.shot-review .review-reject{background:#fff;color:#b91c1c;border-color:#f0a0a0}
+.shot-review .review-reject:hover{background:#fef2f2}
+.shot-review .btn:disabled{opacity:.6;cursor:default}
 .versions{padding:14px;display:flex;flex-direction:column;gap:16px;flex:1;min-height:0;overflow-y:auto}
 .ver .pic{height:118px;border-radius:8px;overflow:hidden;border:1px solid var(--border);background:#111}
 .ver .pic img{width:100%;height:100%;object-fit:cover;display:block}

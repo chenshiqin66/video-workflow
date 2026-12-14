@@ -726,11 +726,22 @@ def _latest_run(session: Session, project_id: uuid.UUID) -> WorkflowRun | None:
     )
 
 
-def _shot_retry_run(session: Session, shot: Shot) -> WorkflowRun | None:
-    """绑定失败镜头媒体所属的 partial_failed 运行，而不是盲目取最新运行。
+# 失败镜头可重试的运行状态。
+# - partial_failed：正常汇合后的终态
+# - awaiting_shot_review：其它镜仍停在镜头审时汇合，运行没被判失败
+# - failed：历史版本里单镜重试汇合会误判失败，保留兼容，避免已有项目无法重试
+_RETRYABLE_RUN_STATUSES = (
+    WorkflowRunStatus.PARTIAL_FAILED,
+    WorkflowRunStatus.AWAITING_SHOT_REVIEW,
+    WorkflowRunStatus.FAILED,
+)
 
-    幂等键含 ``:shot{n}:`` 时，只接受这些任务所在、且仍为 partial_failed 的运行。
-    还没有媒体任务时，退回该项目最新的 partial_failed 运行。
+
+def _shot_retry_run(session: Session, shot: Shot) -> WorkflowRun | None:
+    """绑定失败镜头媒体所属的运行，而不是盲目取最新运行。
+
+    幂等键含 ``:shot{n}:`` 时，只接受这些任务所在、且仍可重试的运行。
+    还没有媒体任务时，退回该项目最新可重试的运行。
     """
     marker = f":shot{shot.shot_number}:"
     media_run_ids = list(
@@ -742,7 +753,7 @@ def _shot_retry_run(session: Session, shot: Shot) -> WorkflowRun | None:
         )
     )
     query = select(WorkflowRun).where(
-        WorkflowRun.status == WorkflowRunStatus.PARTIAL_FAILED,
+        WorkflowRun.status.in_(_RETRYABLE_RUN_STATUSES),
     )
     if media_run_ids:
         query = query.where(WorkflowRun.id.in_(set(media_run_ids)))
@@ -1088,19 +1099,38 @@ def post_trigger_video(
     if shot is None or shot.project_id != project_id:
         raise HTTPException(status_code=404, detail="镜头不存在")
 
-    run = get_active_run(session, project_id)
-    if run is None or run.status in TERMINAL_RUN_STATUSES:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="项目当前没有可恢复的运行",
+    # 失败镜头没有闸门中断（已退出分支），直接走单镜重试回到闸门，
+    # 不要求项目存在活跃运行。
+    if shot.status == ShotStatus.FAILED:
+        retry_run = _shot_retry_run(session, shot)
+        if retry_run is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该镜头已失败，但找不到可重试的运行",
+            )
+        _run_shot_retry(session, graph, shot, retry_run)
+        match = _matching_video_trigger_interrupt(
+            graph, retry_run.thread_id, shot.id
         )
-
-    match = _matching_video_trigger_interrupt(graph, run.thread_id, shot.id)
-    if match is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="该镜头没有待触发的视频生成中断",
-        )
+        if match is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该镜头已失败，重试没有回到可生成状态",
+            )
+        run = retry_run
+    else:
+        run = get_active_run(session, project_id)
+        if run is None or run.status in TERMINAL_RUN_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="项目当前没有可恢复的运行",
+            )
+        match = _matching_video_trigger_interrupt(graph, run.thread_id, shot.id)
+        if match is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该镜头没有待触发的视频生成中断",
+            )
 
     try:
         graph.invoke(
@@ -1139,45 +1169,14 @@ def _matching_video_trigger_interrupt(graph, thread_id: str, shot_id: uuid.UUID)
     return None
 
 
-@router.post("/shots/{shot_id}/retry")
-def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
-    """只重试已汇合的 failed 镜。
+def _run_shot_retry(
+    session: Session, graph: Any, shot: Shot, run: WorkflowRun
+) -> None:
+    """把一镜失败镜头重新推进到视频闸门：重置为 pending，再只 Send 这一镜。
 
-    父图在 partial_failed 时停在 END。直接 Send 子图会在 checkpoint
-    落盘前 interrupt，恢复时找不到这支镜头。这里先把运行改回 running，
-    再用 update_state 落到 prepare_shot_retry，由它只 Send 这一镜。
-
-    运行必须是该镜媒体任务所属的 partial_failed 运行。若项目已有更新的
-    无关运行，返回 409，避免把 retry 打进错误的 thread。
+    复用已就绪的首帧图（从 ensure_first_frame_slot 开始，幂等会命中已有资产）。
     """
-    shot = get_shot(session, shot_id)
-    if shot is None:
-        raise HTTPException(status_code=404, detail="镜头不存在")
-    if shot.status != ShotStatus.FAILED:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="只有失败镜头可以重试",
-        )
-
-    run = _shot_retry_run(session, shot)
-    if run is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="失败镜头尚未汇合为部分失败，不能重试",
-        )
-    latest = _latest_run(session, shot.project_id)
-    if latest is None or latest.id != run.id:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "message": (
-                    "项目存在更新的运行，与失败镜头所属的部分失败运行不一致，不能重试"
-                ),
-                "workflow_run_id": str(run.id),
-                "latest_workflow_run_id": str(latest.id) if latest else None,
-            },
-        )
-
+    shot_id = shot.id
     config = _graph_config(run.thread_id)
     generation = _next_media_generation(session, run.id, shot.shot_number)
     run_id = run.id
@@ -1231,6 +1230,48 @@ def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
                 )
         _restore_shot_retry_failure(session, run_id, shot_id, error)
         raise _graph_failure_response(error) from error
+
+
+@router.post("/shots/{shot_id}/retry")
+def post_shot_retry(shot_id: uuid.UUID, session: SessionDep, graph: GraphDep):
+    """只重试已汇合的 failed 镜。
+
+    父图在 partial_failed 时停在 END。直接 Send 子图会在 checkpoint
+    落盘前 interrupt，恢复时找不到这支镜头。这里先把运行改回 running，
+    再用 update_state 落到 prepare_shot_retry，由它只 Send 这一镜。
+
+    运行必须是该镜媒体任务所属的 partial_failed 运行。若项目已有更新的
+    无关运行，返回 409，避免把 retry 打进错误的 thread。
+    """
+    shot = get_shot(session, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    if shot.status != ShotStatus.FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="只有失败镜头可以重试",
+        )
+
+    run = _shot_retry_run(session, shot)
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="失败镜头尚未汇合为部分失败，不能重试",
+        )
+    latest = _latest_run(session, shot.project_id)
+    if latest is None or latest.id != run.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": (
+                    "项目存在更新的运行，与失败镜头所属的部分失败运行不一致，不能重试"
+                ),
+                "workflow_run_id": str(run.id),
+                "latest_workflow_run_id": str(latest.id) if latest else None,
+            },
+        )
+
+    _run_shot_retry(session, graph, shot, run)
 
     session.expire_all()
     shot = get_shot(session, shot_id)
