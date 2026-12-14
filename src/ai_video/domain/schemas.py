@@ -37,6 +37,8 @@ class ProjectRead(OrmSchema):
     title: str
     source_prompt: str
     status: ProjectStatus
+    # 对应的需求会话 id（可能为空，例如由旧接口直接建的项目）。
+    intake_id: uuid.UUID | None = None
     target_duration: int
     aspect_ratio: str
     resolution: str

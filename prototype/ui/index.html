@@ -131,7 +131,8 @@
     card.className = "card";
     var open = document.createElement("a");
     open.className = "card-open";
-    open.href = "project.html?id=" + encodeURIComponent(item.intake_id);
+    // 入口直接用项目 id：project.html 需要的正是它，省掉一次会话反查。
+    open.href = "project.html?id=" + encodeURIComponent(item.id || item.intake_id);
     var cover = document.createElement("div");
     var dur = null;
     if (item.duration_seconds) {

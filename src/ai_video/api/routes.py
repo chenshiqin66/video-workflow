@@ -27,6 +27,7 @@ from ai_video.domain.enums import (
 from ai_video.domain.models import (
     Asset,
     GenerationJob,
+    IntakeSession,
     ReferenceSlot,
     Shot,
     WorkflowEvent,
@@ -135,7 +136,13 @@ def post_project(payload: ProjectCreate, session: SessionDep):
 
 @router.get("/projects/{project_id}", response_model=ProjectRead)
 def read_project(project_id: uuid.UUID, session: SessionDep):
-    return _project_or_404(session, project_id)
+    project = _project_or_404(session, project_id)
+    intake_id = session.scalar(
+        select(IntakeSession.id).where(IntakeSession.project_id == project_id)
+    )
+    return ProjectRead.model_validate(project).model_copy(
+        update={"intake_id": intake_id}
+    )
 
 
 @router.post("/projects/{project_id}/trash", status_code=status.HTTP_204_NO_CONTENT)

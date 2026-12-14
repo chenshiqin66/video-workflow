@@ -359,12 +359,13 @@
   var continueTalk = document.getElementById("continue-talk");
   var confirmResearch = document.getElementById("confirm-research");
   var sample = new URLSearchParams(location.search).get("sample") === "hanyu";
-  var queryIntakeId = sample ? "" : new URLSearchParams(location.search).get("id");
+  // URL 的 id 现在有两种可能：项目 id（列表页入口）或会话 id（新建对话）。
+  // 先记下原值，解析后 intakeId 才是真正的会话 id。
+  var queryId = sample ? "" : new URLSearchParams(location.search).get("id");
+  var queryIntakeId = queryId;
   var storedIntakeId = "";
   try { storedIntakeId = sessionStorage.getItem("brief-intake-id") || ""; } catch (error) {}
-  var intakeId = sample ? "" : (window.ProjectNav
-    ? ProjectNav.resolveIntakeId(queryIntakeId, storedIntakeId, document.referrer)
-    : (queryIntakeId || ""));
+  var intakeId = sample ? "" : queryIntakeId;
   var researchLive = false;
   var researchStarted = false;
   var scriptLive = false;
@@ -1218,7 +1219,13 @@
   window.updateNodeButtonsNow = updateNodeButtons;
   window.refreshFlowNow = refreshFlow;
   window.projectMediaContext = {
-    get projectId() { return projectId; },
+    // projectId 尚未从会话解析出来、或恰好还是 intake id 时返回 null，
+    // 避免用会话 id 去请求项目接口拿一堆 404。
+    get projectId() {
+      if (!projectId) return null;
+      if (projectId === intakeId) return null;
+      return projectId;
+    },
     get shotNumber() {
       if (!liveShots.length) return 0;
       var shot = liveShots[liveShotIndex] || {};
@@ -1230,10 +1237,28 @@
   };
 
   var intakeStarted = false;
+  // 把候选 id 当项目 id 试一次：命中则绑定 projectId，返回其会话 id（可能为空串）。
+  // 未命中返回 null，表示它不是项目 id（应退回当会话 id 处理）。
+  async function resolveProjectEntry(candidate) {
+    if (!candidate) return null;
+    var res;
+    try {
+      res = await fetch("/api/v1/projects/" + encodeURIComponent(candidate));
+    } catch (error) {
+      return null;
+    }
+    if (!res.ok) return null;
+    var data = null;
+    try { data = await res.json(); } catch (error) { data = null; }
+    projectId = candidate;
+    if (window.refreshFlowNow) window.refreshFlowNow();
+    return (data && data.intake_id) || "";
+  }
+
   function startIntake() {
     if (intakeStarted) return;
     intakeStarted = true;
-    if (intakeId) rememberIntake(intakeId);
+    // URL 的 id 可能是项目 id，确认是会话后再 remember。
     var cachedView = readCachedView(intakeId);
     if (cachedView) render(cachedView);
 
@@ -1254,6 +1279,23 @@
           render(data);
           return;
         }
+        // URL 的 id 优先当项目 id（列表页入口）：拿到项目即绑定，
+        // 并用其 intake_id 继续走会话渲染（聊天/停止/重开都要会话 id）。
+        var projectIntake = await resolveProjectEntry(intakeId);
+        if (projectIntake !== null) {
+          if (projectIntake) rememberIntake(projectIntake);
+          var linked = projectIntake
+            ? await fetch("/api/v1/intakes/" + projectIntake)
+            : { ok: false };
+          if (linked.ok) {
+            render(await linked.json());
+            return;
+          }
+          // 没有会话也照样能工作：projectId 已绑定，进度/分镜都能读。
+          render({ id: "", messages: [], collected: {}, project_id: projectId });
+          return;
+        }
+        rememberIntake(intakeId);
         var existing = await fetch("/api/v1/intakes/" + intakeId);
         var saved = await existing.json();
         if (!existing.ok) {
